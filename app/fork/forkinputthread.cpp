@@ -10,7 +10,8 @@
 #include "SDL_compat.h"
 #include "forkpreferences.h"
 
-ForkInputThread::ForkInputThread()
+ForkInputThread::ForkInputThread(const std::atomic<int>& openGamepads)
+    : m_OpenGamepads(openGamepads)
 {
     if (!ForkPreferences::get()->gamepadThread()) {
         return;
@@ -35,6 +36,12 @@ void ForkInputThread::run()
 #endif
     while (!m_Stop.load(std::memory_order_relaxed)) {
         SDL_JoystickUpdate();
-        std::this_thread::sleep_for(std::chrono::microseconds(k_IntervalUs));
+        if (m_OpenGamepads.load(std::memory_order_relaxed) > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(k_IntervalUs));
+        }
+        else {
+            // Nothing to read; the main thread's own updates still find a pad plugged in
+            std::this_thread::sleep_for(std::chrono::milliseconds(k_IdleIntervalMs));
+        }
     }
 }

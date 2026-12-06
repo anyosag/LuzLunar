@@ -1,20 +1,23 @@
 diff --git a/src/ControlStream.c b/src/ControlStream.c
-index 805b294..4438fbd 100644
+index 805b294..391bea6 100644
 --- a/src/ControlStream.c
 +++ b/src/ControlStream.c
-@@ -129,6 +129,11 @@ static uint64_t firstFrameTimeMs;
+@@ -129,6 +129,14 @@ static uint64_t firstFrameTimeMs;
  static atomic_uint lastEnetRtt;
  static atomic_uint lastEnetRttVariance;
  
 +// LuzLunar's patch: for LiGetForkInputStats()
 +static atomic_uint forkBackpressureWaits;
 +static atomic_uint forkSlowSends;
-+static atomic_uint forkLastPacketsLost;
++// ENet's resends of reliable packets (peer->forkResends, LuzLunar's ENet patch): the last value
++// read and the value at the last reset
++static atomic_uint forkResendsSeen;
++static atomic_uint forkResendsReported;
 +
  static LINKED_BLOCKING_QUEUE referenceFrameControlQueue;
  static LINKED_BLOCKING_QUEUE frameFecStatusQueue;
  static LINKED_BLOCKING_QUEUE asyncCallbackQueue;
-@@ -943,6 +948,7 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
+@@ -943,6 +951,7 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
                  }
  
                  // Release the lock before sleeping to allow another thread to send/receive
@@ -22,7 +25,7 @@ index 805b294..4438fbd 100644
                  PltUnlockMutex(&enetMutex);
                  PltSleepMs(1);
                  PltLockMutex(&enetMutex);
-@@ -952,6 +958,7 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
+@@ -952,6 +961,7 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
              }
  
              if (err >= 0 && peer->state == ENET_PEER_STATE_CONNECTED && !packetFreed && !isPacketSentWaitingForAck(enetPacket)) {
@@ -30,21 +33,29 @@ index 805b294..4438fbd 100644
                  Limelog("Control message took over 10 ms to send (net latency: %u ms | packet loss: %f%%)\n",
                          peer->roundTripTime, peer->packetLoss / (float)ENET_PEER_PACKET_LOSS_SCALE);
              }
-@@ -1955,6 +1962,26 @@ bool isControlDataInTransit(void) {
+@@ -1955,6 +1965,34 @@ bool isControlDataInTransit(void) {
      return ret;
  }
  
 +// LuzLunar's patch: the control stream's part of LiGetForkInputStats()
-+void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* packetsLost, bool reset) {
-+    // Like LiGetEstimatedRttInfo(): only when nobody is using ENet right now, else the last value
++void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* resends, bool reset) {
++    // Like LiGetEstimatedRttInfo(): only when nobody is using ENet right now, else the last value.
++    // ENet's own packetsLost restarts at every loss epoch, so it's no use for a count; forkResends
++    // only goes up (it's per connection: a lower value is a new one)
 +    if (PltTryLockMutex(&enetMutex)) {
 +        if (peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED) {
-+            atomic_store_explicit(&forkLastPacketsLost, peer->packetsLost, memory_order_relaxed);
++            atomic_store_explicit(&forkResendsSeen, peer->forkResends, memory_order_relaxed);
 +        }
 +        PltUnlockMutex(&enetMutex);
 +    }
-+    *packetsLost = atomic_load_explicit(&forkLastPacketsLost, memory_order_relaxed);
++    uint32_t seen = atomic_load_explicit(&forkResendsSeen, memory_order_relaxed);
++    uint32_t reported = atomic_load_explicit(&forkResendsReported, memory_order_relaxed);
++    if (seen < reported) {
++        reported = 0;
++    }
++    *resends = seen - reported;
 +    if (reset) {
++        atomic_store_explicit(&forkResendsReported, seen, memory_order_relaxed);
 +        *backpressureWaits = atomic_exchange_explicit(&forkBackpressureWaits, 0, memory_order_relaxed);
 +        *slowSends = atomic_exchange_explicit(&forkSlowSends, 0, memory_order_relaxed);
 +    }
@@ -58,7 +69,7 @@ index 805b294..4438fbd 100644
      // Opportunistically update the cached RTT stats if nobody is using ENet right now
      if (PltTryLockMutex(&enetMutex)) {
 diff --git a/src/InputStream.c b/src/InputStream.c
-index 9b557a2..9dc5c13 100644
+index 9b557a2..e6e1c80 100644
 --- a/src/InputStream.c
 +++ b/src/InputStream.c
 @@ -56,6 +56,9 @@ typedef struct _PACKET_HOLDER {
@@ -212,10 +223,10 @@ index 9b557a2..9dc5c13 100644
 +    stats->batchingSleeps = FORK_TAKE(forkBatchingSleeps);
 +    stats->batchingSleepsBlocking = FORK_TAKE(forkBatchingSleepsBlocking);
 +#undef FORK_TAKE
-+    forkGetControlStreamInputStats(&stats->backpressureWaits, &stats->slowSends, &stats->enetPacketsLost, reset);
++    forkGetControlStreamInputStats(&stats->backpressureWaits, &stats->slowSends, &stats->enetResends, reset);
 +}
 diff --git a/src/Limelight-internal.h b/src/Limelight-internal.h
-index d41a55c..3075003 100644
+index d41a55c..31170ad 100644
 --- a/src/Limelight-internal.h
 +++ b/src/Limelight-internal.h
 @@ -14,6 +14,9 @@
@@ -223,13 +234,13 @@ index d41a55c..3075003 100644
  #include <stdatomic.h>
  
 +// LuzLunar's patch: the control stream's part of LiGetForkInputStats()
-+void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* packetsLost, bool reset);
++void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* resends, bool reset);
 +
  // Common globals
  extern char* RemoteAddrString;
  extern struct sockaddr_storage RemoteAddr;
 diff --git a/src/Limelight.h b/src/Limelight.h
-index 727e55a..288ef19 100644
+index 727e55a..be85fa4 100644
 --- a/src/Limelight.h
 +++ b/src/Limelight.h
 @@ -916,6 +916,25 @@ typedef struct _RTP_AUDIO_STATS {
@@ -250,7 +261,7 @@ index 727e55a..288ef19 100644
 +    uint32_t batchingSleepsBlocking;        // ... with a controller packet queued behind them
 +    uint32_t backpressureWaits;             // 1 ms waits for ENet's send window, any input packet
 +    uint32_t slowSends;                     // input packets that took over 10 ms to go out
-+    uint32_t enetPacketsLost;               // ENet's resend timeouts so far (not reset)
++    uint32_t enetResends;                   // ENet resends of a reliable packet (a lost one), any channel
 +} FORK_INPUT_STATS, *PFORK_INPUT_STATS;
 +
 +void LiGetForkInputStats(PFORK_INPUT_STATS stats, bool reset);

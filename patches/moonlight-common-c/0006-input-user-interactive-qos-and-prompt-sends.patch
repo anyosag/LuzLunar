@@ -1,5 +1,5 @@
 diff --git a/src/ControlStream.c b/src/ControlStream.c
-index 4438fbd..01e7292 100644
+index 391bea6..f53d8c1 100644
 --- a/src/ControlStream.c
 +++ b/src/ControlStream.c
 @@ -129,6 +129,10 @@ static uint64_t firstFrameTimeMs;
@@ -13,7 +13,7 @@ index 4438fbd..01e7292 100644
  // LuzLunar's patch: for LiGetForkInputStats()
  static atomic_uint forkBackpressureWaits;
  static atomic_uint forkSlowSends;
-@@ -1312,6 +1316,8 @@ static void controlReceiveThreadFunc(void* context) {
+@@ -1315,9 +1319,12 @@ static void controlReceiveThreadFunc(void* context) {
          return;
      }
  
@@ -22,22 +22,37 @@ index 4438fbd..01e7292 100644
      while (!PltIsThreadInterrupted(&controlReceiveThread)) {
          ENetEvent event;
          enet_uint32 waitTimeMs;
-@@ -1389,6 +1395,14 @@ static void controlReceiveThreadFunc(void* context) {
++        bool forkNothingInFlight = false; // LuzLunar's patch
+ 
+         PltLockMutex(&enetMutex);
+ 
+@@ -1330,6 +1337,7 @@ static void controlReceiveThreadFunc(void* context) {
+             if (ENET_TIME_LESS(peer->nextTimeout, client->serviceTime)) {
+                 // This can happen when we have no unacked reliable messages
+                 waitTimeMs = 10;
++                forkNothingInFlight = true; // LuzLunar's patch
+             }
+             else {
+                 // We add 1 ms just to ensure we're unlikely to undershoot the sleep() and have to
+@@ -1392,6 +1400,17 @@ static void controlReceiveThreadFunc(void* context) {
                  }
              }
              else {
-+                // LuzLunar's patch: nothing wakes this thread when input is sent, and with nothing
-+                // reliable in flight it sleeps 10 ms, so a lost input packet's resend could go out
-+                // up to 10 ms after its timeout. While input flows (a send in the last 50 ms), wake
-+                // at least every millisecond
-+                if (PltGetMillis() - atomic_load_explicit(&forkLastInputSendMs, memory_order_relaxed) < 50) {
++                // LuzLunar's patch: nothing wakes this thread when input is sent, so with nothing
++                // reliable in flight when it went to sleep (the 10 ms wait above), an input packet
++                // sent meanwhile could have its resend go out up to 10 ms after its timeout (about
++                // 2 ms on a LAN). While input flows (a send in the last 50 ms), wake every
++                // millisecond then. With something in flight ENet's own deadline is already right,
++                // and a packet sent later times out after it
++                if (forkNothingInFlight &&
++                    PltGetMillis() - atomic_load_explicit(&forkLastInputSendMs, memory_order_relaxed) < 50) {
 +                    waitTimeMs = MIN(waitTimeMs, 1);
 +                }
 +
                  // No events ready - wait for readability or a local RTO timer to expire
                  enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
                  enet_socket_wait(client->socket, &condition, waitTimeMs);
-@@ -1936,6 +1950,7 @@ int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uin
+@@ -1939,6 +1958,7 @@ int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uin
          return -1;
      }
  
@@ -46,7 +61,7 @@ index 4438fbd..01e7292 100644
  }
  
 diff --git a/src/InputStream.c b/src/InputStream.c
-index 9dc5c13..47e0c5b 100644
+index e6e1c80..b99b8a1 100644
 --- a/src/InputStream.c
 +++ b/src/InputStream.c
 @@ -1,5 +1,20 @@
@@ -128,7 +143,7 @@ index 9dc5c13..47e0c5b 100644
                  PltSleepMs((uint32_t)(lastPenPacketTime + PEN_BATCHING_INTERVAL_MS - now));
                  now = PltGetMillis();
 diff --git a/src/Limelight-internal.h b/src/Limelight-internal.h
-index 3075003..70b2859 100644
+index 31170ad..91bd41d 100644
 --- a/src/Limelight-internal.h
 +++ b/src/Limelight-internal.h
 @@ -14,6 +14,10 @@
@@ -140,10 +155,10 @@ index 3075003..70b2859 100644
 +void forkRaiseThreadQos(const char* name);
 +
  // LuzLunar's patch: the control stream's part of LiGetForkInputStats()
- void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* packetsLost, bool reset);
+ void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* resends, bool reset);
  
 diff --git a/src/Limelight.h b/src/Limelight.h
-index 288ef19..df78164 100644
+index be85fa4..06611e4 100644
 --- a/src/Limelight.h
 +++ b/src/Limelight.h
 @@ -927,7 +927,7 @@ typedef struct _FORK_INPUT_STATS {
@@ -154,4 +169,4 @@ index 288ef19..df78164 100644
 +    uint32_t batchingSleepsBlocking;        // ... skipped because a controller packet was queued behind them
      uint32_t backpressureWaits;             // 1 ms waits for ENet's send window, any input packet
      uint32_t slowSends;                     // input packets that took over 10 ms to go out
-     uint32_t enetPacketsLost;               // ENet's resend timeouts so far (not reset)
+     uint32_t enetResends;                   // ENet resends of a reliable packet (a lost one), any channel

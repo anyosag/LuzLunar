@@ -162,6 +162,23 @@ namespace
 {
     id s_StreamActivity = nil;
     int s_StreamActivityCount = 0;
+    id s_PowerStateObserver = nil;
+
+    // The activity follows Low Power Mode while a stream runs: taken when it's off, dropped when
+    // it's on. Main thread
+    void matchStreamActivityToPowerState()
+    {
+        bool want = s_StreamActivityCount > 0 && !MacIntegration::lowPowerModeEnabled();
+        if (want && s_StreamActivity == nil) {
+            s_StreamActivity = [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                                                               reason:@"Streaming"] retain];
+        }
+        else if (!want && s_StreamActivity != nil) {
+            [[NSProcessInfo processInfo] endActivity:s_StreamActivity];
+            [s_StreamActivity release];
+            s_StreamActivity = nil;
+        }
+    }
 
     CFRunLoopObserverRef s_RunLoopProbe = nullptr;
     std::function<void(double)> s_RunLoopProbeCallback;
@@ -181,11 +198,18 @@ namespace
 void MacIntegration::beginStreamActivity()
 {
     @autoreleasepool {
-        if (s_StreamActivityCount++ > 0 || lowPowerModeEnabled()) {
+        if (s_StreamActivityCount++ > 0) {
             return;
         }
-        s_StreamActivity = [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
-                                                                           reason:@"Streaming"] retain];
+        matchStreamActivityToPowerState();
+        // Low Power Mode can change mid-stream. macOS posts this on any thread; the main queue
+        // brings it to the stream's (the main) thread, which runs it while SDL pumps events
+        s_PowerStateObserver = [[[NSNotificationCenter defaultCenter] addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                                                                                  object:nil
+                                                                                   queue:[NSOperationQueue mainQueue]
+                                                                              usingBlock:^(NSNotification*) {
+            matchStreamActivityToPowerState();
+        }] retain];
     }
 }
 
@@ -195,11 +219,12 @@ void MacIntegration::endStreamActivity()
         if (s_StreamActivityCount == 0 || --s_StreamActivityCount > 0) {
             return;
         }
-        if (s_StreamActivity != nil) {
-            [[NSProcessInfo processInfo] endActivity:s_StreamActivity];
-            [s_StreamActivity release];
-            s_StreamActivity = nil;
+        if (s_PowerStateObserver != nil) {
+            [[NSNotificationCenter defaultCenter] removeObserver:s_PowerStateObserver];
+            [s_PowerStateObserver release];
+            s_PowerStateObserver = nil;
         }
+        matchStreamActivityToPowerState();
     }
 }
 

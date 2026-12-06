@@ -2179,7 +2179,7 @@ void Session::exec()
         }
     });
     // [fork] Controllers read on a thread of their own, when that's on in Settings
-    std::unique_ptr<ForkInputThread> forkInputThread = std::make_unique<ForkInputThread>();
+    std::unique_ptr<ForkInputThread> forkInputThread = std::make_unique<ForkInputThread>(m_InputHandler->forkOpenGamepads());
 
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.

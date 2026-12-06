@@ -100,9 +100,21 @@ static void testReports()
 
 static void testFoldRule()
 {
-    CHECK(foldsIntoAxisSend(true, 3, 3));
-    CHECK(!foldsIntoAxisSend(true, 4, 3));      // another gamepad's
-    CHECK(!foldsIntoAxisSend(false, 3, 3));     // a button (or anything else) at the head
+    using K = QueuedKind;
+    const K a3 { K::GamepadAxis, 3 }, a4 { K::GamepadAxis, 4 }, joy { K::RawJoystick, -1 }, other { K::Other, -1 };
+
+    // SDL3's order: each gamepad axis event, then the joystick event it came from
+    const K twoReports[] = { joy, a3, joy, a3, joy };
+    CHECK(axisEventsToFold(twoReports, 5, 3) == 2);
+    // A button between reports: the axis after it isn't sent ahead of it
+    const K buttonBetween[] = { joy, a3, other, joy, a3 };
+    CHECK(axisEventsToFold(buttonBetween, 5, 3) == 1);
+    // Another gamepad's axis stops it too
+    const K otherPad[] = { a4, a3 };
+    CHECK(axisEventsToFold(otherPad, 2, 3) == 0);
+    const K onlyJoystick[] = { joy, joy };
+    CHECK(axisEventsToFold(onlyJoystick, 2, 3) == 0);
+    CHECK(axisEventsToFold(nullptr, 0, 3) == 0);
 
     Monitor monitor(10000);
     CHECK(!monitor.due(50000));                 // nothing yet

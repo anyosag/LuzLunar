@@ -14,21 +14,28 @@
 // once (SDL_SendWakeupEvent()), and are handled there as before: the handlers, combos, mouse
 // emulation and everything they touch stay on the main thread, so nothing new needs locking.
 // It doesn't help while the main thread is busy; the gamepad log (gamepadhealth.h) shows that.
+// With no gamepad open it reads every k_IdleIntervalMs instead, so a stream without one doesn't
+// wake 4000 times a second for nothing; the input handler keeps the count (forkOpenGamepads()). It
+// mustn't ask SDL for the count itself: SDL_NumJoysticks() rebuilds sdl2-compat's device list,
+// which the main thread may be reading.
 class ForkInputThread
 {
 public:
-    // Starts the thread if the setting is on; a no-op otherwise. Main thread
-    ForkInputThread();
+    // Starts the thread if the setting is on; a no-op otherwise. `openGamepads` must outlive it.
+    // Main thread
+    explicit ForkInputThread(const std::atomic<int>& openGamepads);
     ~ForkInputThread();
 
     ForkInputThread(const ForkInputThread&) = delete;
     ForkInputThread& operator=(const ForkInputThread&) = delete;
 
     static constexpr int k_IntervalUs = 250;
+    static constexpr int k_IdleIntervalMs = 20;
 
 private:
     void run();
 
+    const std::atomic<int>& m_OpenGamepads;
     std::atomic<bool> m_Stop { false };
     std::thread m_Thread;
 };
