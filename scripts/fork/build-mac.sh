@@ -53,6 +53,11 @@ fi
 echo Updating dependencies
 python3 "$SOURCE_ROOT/setup-deps.py" || fail "Dependency download failed!"
 
+# The same SDL with libusb, for controllers with an Xbox 360 interface that macOS has no driver for
+# (scripts/fork/build-sdl3-libusb.sh). Before the LTO flags below, which are the app's, not SDL's
+echo Building SDL with libusb
+bash "$SOURCE_ROOT/scripts/fork/build-sdl3-libusb.sh" "$SOURCE_ROOT" || fail "SDL with libusb didn't build!"
+
 echo Applying patches to submodules
 bash "$SOURCE_ROOT/scripts/fork/apply-patches.sh" || fail "A patch in patches/ no longer applies!"
 
