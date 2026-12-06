@@ -55,6 +55,8 @@ public:
 
     // Files copied in Finder or Explorer cross with the clipboard too (clipfiles.*, clipboardsync.cpp)
     Q_PROPERTY(bool clipboardFiles READ clipboardFiles WRITE setClipboardFiles NOTIFY clipboardFilesChanged)
+    // Read controllers on a thread of their own during streams (forkinputthread.h), off by default
+    Q_PROPERTY(bool gamepadThread READ gamepadThread WRITE setGamepadThread NOTIFY gamepadThreadChanged)
 
     // The app name and stream stats beside the camera notch in fullscreen (macOS)
     Q_PROPERTY(bool notchBar READ notchBar WRITE setNotchBar NOTIFY notchBarChanged)
@@ -200,6 +202,9 @@ public:
     bool clipboardFiles() const { return m_ClipboardFiles; }
     void setClipboardFiles(bool enabled);
 
+    bool gamepadThread() const { return m_GamepadThread; }
+    void setGamepadThread(bool enabled);
+
     bool notchBar() const { return m_NotchBar; }
     void setNotchBar(bool enabled);
 
@@ -242,6 +247,7 @@ signals:
     void keyTargetsChanged();
     void clipboardSyncModeChanged();
     void clipboardFilesChanged();
+    void gamepadThreadChanged();
     void notchBarChanged();
     void describeDisplayChanged();
     void hdrPeakOverrideChanged();
@@ -267,6 +273,7 @@ private:
     ForkKeymap::Map m_KeyMap;
     int m_ClipboardSyncMode;
     bool m_ClipboardFiles;
+    bool m_GamepadThread;
     bool m_NotchBar;
     bool m_NotchBarStats;
     int m_NotchBarHints;

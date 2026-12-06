@@ -31,6 +31,7 @@
 #define SER_MACSHORTCUTSALL "fork/macShortcutsAll"
 #define SER_TRACKPADPAUSEMACSETTINGS "fork/trackpadPauseMacSettings"
 #define SER_CLIPBOARDFILES "fork/clipboardFiles"
+#define SER_GAMEPADTHREAD "fork/gamepadThread"
 #define SER_TRACKPADSCROLLSPEED "fork/trackpadScrollSpeed"
 #define SER_MACDRIVE "fork/macDrive"
 #define SER_MACDRIVELAST "fork/macDriveLast"
@@ -93,6 +94,7 @@ ForkPreferences::ForkPreferences(QObject* parent)
       m_KeyMap(defaultKeyMap()),
       m_ClipboardSyncMode(CSM_MANUAL),
       m_ClipboardFiles(true),
+      m_GamepadThread(false),
       m_NotchBar(true),
       m_NotchBarStats(true),
       m_NotchBarHints(0),
@@ -133,6 +135,7 @@ ForkPreferences::ForkPreferences(QObject* parent)
     }
 
     m_ClipboardFiles = settings.value(SER_CLIPBOARDFILES, m_ClipboardFiles).toBool();
+    m_GamepadThread = settings.value(SER_GAMEPADTHREAD, m_GamepadThread).toBool();
     m_NotchBar = settings.value(SER_NOTCHBAR, m_NotchBar).toBool();
     m_NotchBarStats = settings.value(SER_NOTCHBARSTATS, m_NotchBarStats).toBool();
     m_NotchBarHints = settings.value(SER_NOTCHBARHINTS, m_NotchBarHints).toInt();
@@ -251,6 +254,17 @@ void ForkPreferences::setClipboardFiles(bool enabled)
     m_ClipboardFiles = enabled;
     QSettings().setValue(SER_CLIPBOARDFILES, enabled);
     emit clipboardFilesChanged();
+}
+
+void ForkPreferences::setGamepadThread(bool enabled)
+{
+    if (enabled == m_GamepadThread) {
+        return;
+    }
+
+    m_GamepadThread = enabled;
+    QSettings().setValue(SER_GAMEPADTHREAD, enabled);
+    emit gamepadThreadChanged();
 }
 
 void ForkPreferences::setTrackpadScrollSpeed(double speed)

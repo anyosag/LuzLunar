@@ -82,6 +82,8 @@ SOURCES += \
     $$PWD/bitraterules.cpp \
     $$PWD/audiohealth.cpp \
     $$PWD/audiopacing.cpp \
+    $$PWD/gamepadhealth.cpp \
+    $$PWD/forkinputthread.cpp \
     $$PWD/hostpacing.cpp \
     $$PWD/macdrive.cpp \
     $$PWD/macdriverules.cpp \
@@ -160,6 +162,8 @@ HEADERS += \
     $$PWD/bitraterules.h \
     $$PWD/audiohealth.h \
     $$PWD/audiopacing.h \
+    $$PWD/gamepadhealth.h \
+    $$PWD/forkinputthread.h \
     $$PWD/bitratestate.h \
     $$PWD/macdrive.h \
     $$PWD/macdriverules.h \

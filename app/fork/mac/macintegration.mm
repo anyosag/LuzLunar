@@ -6,6 +6,7 @@
 
 #include <dlfcn.h>
 #include <libproc.h>
+#include <mach/mach_time.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
@@ -155,6 +156,86 @@ bool MacIntegration::lowPowerModeEnabled()
         return [[NSProcessInfo processInfo] isLowPowerModeEnabled];
     }
     return false;
+}
+
+namespace
+{
+    id s_StreamActivity = nil;
+    int s_StreamActivityCount = 0;
+
+    CFRunLoopObserverRef s_RunLoopProbe = nullptr;
+    std::function<void(double)> s_RunLoopProbeCallback;
+    uint64_t s_RunLoopBusySince = 0;
+
+    double machToMs(uint64_t ticks)
+    {
+        static mach_timebase_info_data_t timebase = [] {
+            mach_timebase_info_data_t info;
+            mach_timebase_info(&info);
+            return info;
+        }();
+        return static_cast<double>(ticks) * timebase.numer / timebase.denom / 1e6;
+    }
+}
+
+void MacIntegration::beginStreamActivity()
+{
+    @autoreleasepool {
+        if (s_StreamActivityCount++ > 0 || lowPowerModeEnabled()) {
+            return;
+        }
+        s_StreamActivity = [[[NSProcessInfo processInfo] beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                                                                           reason:@"Streaming"] retain];
+    }
+}
+
+void MacIntegration::endStreamActivity()
+{
+    @autoreleasepool {
+        if (s_StreamActivityCount == 0 || --s_StreamActivityCount > 0) {
+            return;
+        }
+        if (s_StreamActivity != nil) {
+            [[NSProcessInfo processInfo] endActivity:s_StreamActivity];
+            [s_StreamActivity release];
+            s_StreamActivity = nil;
+        }
+    }
+}
+
+void MacIntegration::startRunLoopProbe(std::function<void(double busyMs)> onBusy)
+{
+    stopRunLoopProbe();
+    s_RunLoopProbeCallback = std::move(onBusy);
+    s_RunLoopBusySince = 0;
+    // After waiting: the run loop starts working; before waiting (or exiting a nested run, as
+    // SDL's event pump does): it's done. The time between is time SDL couldn't read controllers
+    s_RunLoopProbe = CFRunLoopObserverCreateWithHandler(kCFAllocatorDefault,
+                                                        kCFRunLoopAfterWaiting | kCFRunLoopBeforeWaiting | kCFRunLoopExit,
+                                                        true, 0, ^(CFRunLoopObserverRef, CFRunLoopActivity activity) {
+        uint64_t now = mach_absolute_time();
+        if (activity == kCFRunLoopAfterWaiting) {
+            s_RunLoopBusySince = now;
+        }
+        else if (s_RunLoopBusySince != 0) {
+            double busy = machToMs(now - s_RunLoopBusySince);
+            s_RunLoopBusySince = 0;
+            if (s_RunLoopProbeCallback) {
+                s_RunLoopProbeCallback(busy);
+            }
+        }
+    });
+    CFRunLoopAddObserver(CFRunLoopGetMain(), s_RunLoopProbe, kCFRunLoopCommonModes);
+}
+
+void MacIntegration::stopRunLoopProbe()
+{
+    if (s_RunLoopProbe != nullptr) {
+        CFRunLoopRemoveObserver(CFRunLoopGetMain(), s_RunLoopProbe, kCFRunLoopCommonModes);
+        CFRelease(s_RunLoopProbe);
+        s_RunLoopProbe = nullptr;
+    }
+    s_RunLoopProbeCallback = nullptr;
 }
 
 void MacIntegration::stayInBackground()

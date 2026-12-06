@@ -1,0 +1,157 @@
+diff --git a/src/ControlStream.c b/src/ControlStream.c
+index 4438fbd..01e7292 100644
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -129,6 +129,10 @@ static uint64_t firstFrameTimeMs;
+ static atomic_uint lastEnetRtt;
+ static atomic_uint lastEnetRttVariance;
+ 
++// LuzLunar's patch: when the input stream last sent a packet, so the receive thread wakes often
++// enough while input flows (controlReceiveThreadFunc())
++static _Atomic uint64_t forkLastInputSendMs;
++
+ // LuzLunar's patch: for LiGetForkInputStats()
+ static atomic_uint forkBackpressureWaits;
+ static atomic_uint forkSlowSends;
+@@ -1312,6 +1316,8 @@ static void controlReceiveThreadFunc(void* context) {
+         return;
+     }
+ 
++    forkRaiseThreadQos("Control receive"); // LuzLunar's patch
++
+     while (!PltIsThreadInterrupted(&controlReceiveThread)) {
+         ENetEvent event;
+         enet_uint32 waitTimeMs;
+@@ -1389,6 +1395,14 @@ static void controlReceiveThreadFunc(void* context) {
+                 }
+             }
+             else {
++                // LuzLunar's patch: nothing wakes this thread when input is sent, and with nothing
++                // reliable in flight it sleeps 10 ms, so a lost input packet's resend could go out
++                // up to 10 ms after its timeout. While input flows (a send in the last 50 ms), wake
++                // at least every millisecond
++                if (PltGetMillis() - atomic_load_explicit(&forkLastInputSendMs, memory_order_relaxed) < 50) {
++                    waitTimeMs = MIN(waitTimeMs, 1);
++                }
++
+                 // No events ready - wait for readability or a local RTO timer to expire
+                 enet_uint32 condition = ENET_SOCKET_WAIT_RECEIVE;
+                 enet_socket_wait(client->socket, &condition, waitTimeMs);
+@@ -1936,6 +1950,7 @@ int sendInputPacketOnControlStream(unsigned char* data, unsigned int length, uin
+         return -1;
+     }
+ 
++    atomic_store_explicit(&forkLastInputSendMs, PltGetMillis(), memory_order_relaxed); // LuzLunar's patch
+     return 0;
+ }
+ 
+diff --git a/src/InputStream.c b/src/InputStream.c
+index 9dc5c13..47e0c5b 100644
+--- a/src/InputStream.c
++++ b/src/InputStream.c
+@@ -1,5 +1,20 @@
+ #include "Limelight-internal.h"
+ 
++#ifdef __APPLE__
++#include <pthread.h>
++#include <sys/qos.h>
++#endif
++
++// LuzLunar's patch: see Limelight-internal.h
++void forkRaiseThreadQos(const char* name) {
++#ifdef __APPLE__
++    int err = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++    Limelog("%s thread: user-interactive QoS %s (%d)\n", name, err == 0 ? "set" : "not set", err);
++#else
++    (void)name;
++#endif
++}
++
+ static SOCKET inputSock = INVALID_SOCKET;
+ static unsigned char currentAesIv[16];
+ static atomic_bool initialized;
+@@ -118,12 +133,15 @@ static bool forkControllerPacketQueued(void) {
+     return queued;
+ }
+ 
+-// A mouse or pen batching sleep is about to happen: counted, and whether a controller packet waits on it
+-static void forkNoteBatchingSleep(void) {
++// A mouse or pen batching sleep is due: counted. When a controller packet waits behind it, the
++// sleep is skipped (returns false), so the controller packet isn't held up to batch mouse moves
++static bool forkNoteBatchingSleep(void) {
+     atomic_fetch_add_explicit(&forkBatchingSleeps, 1, memory_order_relaxed);
+     if (forkControllerPacketQueued()) {
+         atomic_fetch_add_explicit(&forkBatchingSleepsBlocking, 1, memory_order_relaxed);
++        return false;
+     }
++    return true;
+ }
+ static PPACKET_HOLDER currentQueuedRelativeMousePacket;
+ static PPACKET_HOLDER currentQueuedAbsoluteMousePacket;
+@@ -413,6 +431,8 @@ static void inputSendThreadProc(void* context) {
+     uint64_t lastMousePacketTime = 0;
+     uint64_t lastPenPacketTime = 0;
+ 
++    forkRaiseThreadQos("Input send"); // LuzLunar's patch
++
+     while (!PltIsThreadInterrupted(&inputSendThread)) {
+         err = LbqWaitForQueueElement(&packetQueue, (void**)&holder);
+         if (err != LBQ_SUCCESS) {
+@@ -453,8 +473,7 @@ static void inputSendThreadProc(void* context) {
+             uint64_t now = PltGetMillis();
+ 
+             // Delay for batching if required
+-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+-                forkNoteBatchingSleep(); // LuzLunar's patch
++            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS && forkNoteBatchingSleep()) { // LuzLunar's patch
+                 flushInputOnControlStream();
+                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
+                 now = PltGetMillis();
+@@ -524,8 +543,7 @@ static void inputSendThreadProc(void* context) {
+             uint64_t now = PltGetMillis();
+ 
+             // Delay for batching if required
+-            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
+-                forkNoteBatchingSleep(); // LuzLunar's patch
++            if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS && forkNoteBatchingSleep()) { // LuzLunar's patch
+                 flushInputOnControlStream();
+                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
+                 now = PltGetMillis();
+@@ -546,8 +564,7 @@ static void inputSendThreadProc(void* context) {
+             uint64_t now = PltGetMillis();
+ 
+             // Delay for batching if required
+-            if (now < lastPenPacketTime + PEN_BATCHING_INTERVAL_MS) {
+-                forkNoteBatchingSleep(); // LuzLunar's patch
++            if (now < lastPenPacketTime + PEN_BATCHING_INTERVAL_MS && forkNoteBatchingSleep()) { // LuzLunar's patch
+                 flushInputOnControlStream();
+                 PltSleepMs((uint32_t)(lastPenPacketTime + PEN_BATCHING_INTERVAL_MS - now));
+                 now = PltGetMillis();
+diff --git a/src/Limelight-internal.h b/src/Limelight-internal.h
+index 3075003..70b2859 100644
+--- a/src/Limelight-internal.h
++++ b/src/Limelight-internal.h
+@@ -14,6 +14,10 @@
+ #include <enet/enet.h>
+ #include <stdatomic.h>
+ 
++// LuzLunar's patch: the input send and control receive threads run at user-interactive QoS on
++// Apple platforms, so their wakeups aren't delayed behind the rest of the app (no-op elsewhere)
++void forkRaiseThreadQos(const char* name);
++
+ // LuzLunar's patch: the control stream's part of LiGetForkInputStats()
+ void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* packetsLost, bool reset);
+ 
+diff --git a/src/Limelight.h b/src/Limelight.h
+index 288ef19..df78164 100644
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -927,7 +927,7 @@ typedef struct _FORK_INPUT_STATS {
+     uint64_t controllerSendUsTotal;         // taken -> handed to the network (encryption, ENet), summed
+     uint32_t controllerSendUsMax;
+     uint32_t batchingSleeps;                // mouse/pen batching sleeps on the send thread
+-    uint32_t batchingSleepsBlocking;        // ... with a controller packet queued behind them
++    uint32_t batchingSleepsBlocking;        // ... skipped because a controller packet was queued behind them
+     uint32_t backpressureWaits;             // 1 ms waits for ENet's send window, any input packet
+     uint32_t slowSends;                     // input packets that took over 10 ms to go out
+     uint32_t enetPacketsLost;               // ENet's resend timeouts so far (not reset)

@@ -3,6 +3,7 @@
 #include <QString>
 #include <QtGlobal>
 
+#include <functional>
 #include <string>
 
 class QWindow;
@@ -57,6 +58,18 @@ namespace MacIntegration
     // QGuiApplication: with no NSApp yet, the policy is set as the launch finishes, before macOS
     // shows the app in the Dock.
     void stayInBackground();
+
+    // A stream is running: macOS shouldn't coalesce the app's timers or put it in App Nap, which
+    // would stretch SDL's 1 ms controller reads (NSActivityLatencyCritical). Not in Low Power Mode,
+    // where saving power wins. Begin and end nest by count, from the stream's thread
+    void beginStreamActivity();
+    void endStreamActivity();
+
+    // Calls onBusy (on the main thread) with how long each pass of the main run loop was busy
+    // between waits: timers, dispatched blocks, display links. SDL reads controllers only between
+    // those passes, so a long one holds controller input. Stop before onBusy's owner goes away
+    void startRunLoopProbe(std::function<void(double busyMs)> onBusy);
+    void stopRunLoopProbe();
 #else
     inline void setStreamShortcutGuard(bool) {}
     inline bool clipboardHasConcealedContent() { return false; }
@@ -70,5 +83,9 @@ namespace MacIntegration
     inline void setDockBadge(const QString&) {}
     inline bool lowPowerModeEnabled() { return false; }
     inline void stayInBackground() {}
+    inline void beginStreamActivity() {}
+    inline void endStreamActivity() {}
+    inline void startRunLoopProbe(std::function<void(double)>) {}
+    inline void stopRunLoopProbe() {}
 #endif
 }

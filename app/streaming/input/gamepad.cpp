@@ -8,6 +8,65 @@
 
 #include <QtMath>
 
+#include <cstdio>
+#include <string>
+
+// [fork] A steady clock in ms for the gamepad latency log, finer than SDL_GetTicks()
+static double forkNowMs()
+{
+    return static_cast<double>(SDL_GetPerformanceCounter()) * 1000.0 / static_cast<double>(SDL_GetPerformanceFrequency());
+}
+
+// [fork] moonlight-common-c's side of a gamepad packet's way out (LiGetForkInputStats()), since
+// the last call, and ENet's round trip
+static std::string forkInputStatsLine()
+{
+    FORK_INPUT_STATS s = {};
+    LiGetForkInputStats(&s, true);
+    uint32_t rtt = 0, rttVariance = 0;
+    bool haveRtt = LiGetEstimatedRttInfo(&rtt, &rttVariance);
+    char line[400];
+    snprintf(line, sizeof(line),
+             "to the network: %u packets (%u updates folded into queued ones), queued avg %.0f max %u us, "
+             "sending avg %.0f max %u us, %u of %u mouse batching waits skipped for a controller packet, "
+             "%u send-window waits, %u slow sends, %u ENet resends so far, round trip %s",
+             s.controllerPacketsSent, s.controllerPacketsCoalesced,
+             s.controllerPacketsSent ? (double)s.controllerQueueUsTotal / s.controllerPacketsSent : 0.0, s.controllerQueueUsMax,
+             s.controllerPacketsSent ? (double)s.controllerSendUsTotal / s.controllerPacketsSent : 0.0, s.controllerSendUsMax,
+             s.batchingSleepsBlocking, s.batchingSleeps, s.backpressureWaits, s.slowSends, s.enetPacketsLost,
+             haveRtt ? (std::to_string(rtt) + " ms, variance " + std::to_string(rttVariance) + " ms").c_str() : "unknown");
+    return line;
+}
+
+void SdlInputHandler::forkGamepadHealthTick(double nowMs)
+{
+    if (!m_ForkGamepadHealth.due(nowMs)) {
+        return;
+    }
+    std::string line = m_ForkGamepadHealth.report(nowMs, forkInputStatsLine());
+    if (!line.empty()) {
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] Gamepad, last 10 s: %s", line.c_str());
+    }
+}
+
+void SdlInputHandler::forkLoopWaiting()
+{
+    if (m_ForkLoopResumedMs >= 0) {
+        m_ForkGamepadHealth.loopTurn(forkNowMs() - m_ForkLoopResumedMs);
+    }
+}
+
+void SdlInputHandler::forkLoopResumed()
+{
+    m_ForkLoopResumedMs = forkNowMs();
+    forkGamepadHealthTick(m_ForkLoopResumedMs);
+}
+
+void SdlInputHandler::forkRunLoopBusy(double busyMs)
+{
+    m_ForkGamepadHealth.runLoopBusy(busyMs);
+}
+
 // How long the Start button must be pressed to toggle mouse emulation
 #define MOUSE_EMULATION_LONG_PRESS_TIME 750
 
@@ -112,6 +171,7 @@ void SdlInputHandler::sendGamepadState(GamepadState* state)
                                lsY,
                                rsX,
                                rsY);
+    m_ForkGamepadHealth.sent(); // [fork]
 }
 
 void SdlInputHandler::sendGamepadBatteryState(GamepadState* state, SDL_JoystickPowerLevel level)
@@ -220,6 +280,11 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
         return;
     }
 
+    // [fork] For the gamepad latency log: when it came, how late, how many more were folded in
+    double forkStartMs = forkNowMs();
+    double forkLagMs = (double)(int32_t)(SDL_GetTicks() - event->timestamp); // signed: a hair ahead isn't 49 days
+    int forkFolded = 0;
+
     // Batch all pending axis motion events for this gamepad to save CPU time
     SDL_Event nextEvent;
     bool dirty = false;
@@ -256,25 +321,33 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
                 return;
         }
 
-        // Check for another event to batch with
-        if (SDL_PeepEvents(&nextEvent, 1, SDL_PEEKEVENT, SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERAXISMOTION) <= 0) {
+        // Check for another event to batch with. [fork] Only the event at the head of the queue:
+        // upstream peeked by type, which reached past a queued button event to a later report's
+        // axes, and sent them before the button (GamepadHealth::foldsIntoAxisSend())
+        if (SDL_PeepEvents(&nextEvent, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) <= 0 ||
+            !GamepadHealth::foldsIntoAxisSend(nextEvent.type == SDL_CONTROLLERAXISMOTION,
+                                              nextEvent.type == SDL_CONTROLLERAXISMOTION ? (int)nextEvent.caxis.which : -1,
+                                              (int)gameControllerId)) {
+            // Stop batching at anything else, including a different gamepad's axis
             break;
         }
 
         event = &nextEvent.caxis;
-        if (event->which != gameControllerId) {
-            // Stop batching if a different gamepad interrupts us
-            break;
-        }
 
         // Remove the next event to batch
         SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERAXISMOTION);
+        forkFolded++; // [fork]
     }
 
     // Only send the gamepad state to the host if it's not in mouse emulation mode
     if (state->mouseEmulationTimer == 0 && dirty) {
         sendGamepadState(state);
     }
+
+    // [fork]
+    double forkNow = forkNowMs();
+    m_ForkGamepadHealth.axisEvent(forkNow, forkLagMs, forkFolded);
+    m_ForkGamepadHealth.handled((forkNow - forkStartMs) * 1000.0);
 }
 
 void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* event)
@@ -290,6 +363,9 @@ void SdlInputHandler::handleControllerButtonEvent(SDL_ControllerButtonEvent* eve
     if (state == NULL) {
         return;
     }
+
+    // [fork] For the gamepad latency log (gamepadhealth.h)
+    m_ForkGamepadHealth.buttonEvent(forkNowMs(), (double)(int32_t)(SDL_GetTicks() - event->timestamp));
 
     if (m_SwapFaceButtons) {
         switch (event->button) {

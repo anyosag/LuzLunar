@@ -1,5 +1,6 @@
 import QtQuick
 
+import ForkPreferences 1.0
 import ForkTheme 1.0
 import StreamingPreferences 1.0
 import SystemProperties 1.0
@@ -149,6 +150,14 @@ Column {
                 help: qsTr("Allows LuzLunar to capture gamepad inputs even if it's not the current window in focus")
                 checked: StreamingPreferences.backgroundGamepad
                 onToggled: (on) => StreamingPreferences.backgroundGamepad = on
+            }
+
+            // [fork] forkinputthread.h
+            ForkSwitchRow {
+                label: qsTr("Read controllers on their own thread")
+                help: qsTr("Reads gamepads every quarter millisecond on a thread of their own instead of every millisecond with the rest of the stream, so a press reaches the PC a little sooner. It costs some CPU while a gamepad is connected. Takes effect at the next stream.")
+                checked: ForkPreferences.gamepadThread
+                onToggled: (on) => ForkPreferences.gamepadThread = on
             }
         }
     }
