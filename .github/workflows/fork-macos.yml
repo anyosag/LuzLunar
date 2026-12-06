@@ -598,6 +598,10 @@ jobs:
           clang++ -std=c++17 -Wall -Wextra -Iapp \
             tests/fork/audiopacing_test.cpp app/fork/audiopacing.cpp -o "$RUNNER_TEMP/audiopacing_test"
           "$RUNNER_TEMP/audiopacing_test"
+          # A stream's gamepad input on the Mac: gaps, SDL's lag, folded axis events, loop and run loop stalls
+          clang++ -std=c++17 -Wall -Wextra -Iapp \
+            tests/fork/gamepadhealth_test.cpp app/fork/gamepadhealth.cpp -o "$RUNNER_TEMP/gamepadhealth_test"
+          "$RUNNER_TEMP/gamepadhealth_test"
           # And where it is in Mac trackpad mode: the moves, the PC's corrections, when it shows, how big
           clang++ -std=c++17 -Wall -Wextra -Iapp \
             tests/fork/cursorrules_test.cpp app/fork/cursorrules.cpp -o "$RUNNER_TEMP/cursorrules_test"

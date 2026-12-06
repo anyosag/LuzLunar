@@ -5,6 +5,8 @@
 
 #include "SDL_compat.h"
 
+#include "fork/gamepadhealth.h" // [fork]
+
 struct GamepadState {
     SDL_GameController* controller;
     SDL_JoystickID jsId;
@@ -174,6 +176,12 @@ public:
     static
     QString getUnmappedGamepads();
 
+    // [fork] The stream's loop around its wait for events, and the main run loop's busy passes,
+    // for the gamepad latency log (gamepadhealth.h); main thread
+    void forkLoopWaiting();
+    void forkLoopResumed();
+    void forkRunLoopBusy(double busyMs);
+
 private:
     enum KeyCombo {
         KeyComboQuit,
@@ -242,6 +250,9 @@ private:
 
     int m_GamepadMask;
     GamepadState m_GamepadState[MAX_GAMEPADS];
+    GamepadHealth::Monitor m_ForkGamepadHealth; // [fork]
+    double m_ForkLoopResumedMs = -1; // [fork]
+    void forkGamepadHealthTick(double nowMs); // [fork]
     QSet<uint32_t> m_KeysDown;
     bool m_FakeMouseCaptureActive;
     bool m_KeyboardCaptureActive;

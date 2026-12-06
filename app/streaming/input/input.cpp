@@ -222,6 +222,14 @@ SdlInputHandler::SdlInputHandler(StreamingPreferences& prefs, int streamWidth, i
 
 SdlInputHandler::~SdlInputHandler()
 {
+    // [fork] The stream's gamepad input, as a whole, for the log (gamepadhealth.h)
+    {
+        std::string summary = m_ForkGamepadHealth.summary();
+        if (!summary.empty()) {
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] Gamepad, the whole stream: %s", summary.c_str());
+        }
+    }
+
     for (int i = 0; i < MAX_GAMEPADS; i++) {
         if (m_GamepadState[i].mouseEmulationTimer != 0) {
             Session::get()->notifyMouseEmulationMode(false);

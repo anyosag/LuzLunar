@@ -15,6 +15,7 @@
 #include "fork/forkreconnect.h" // [fork]
 #include "fork/forkstreamextensions.h" // [fork]
 #include "fork/forkvideoscaling.h" // [fork]
+#include "fork/mac/macintegration.h" // [fork]
 #include "fork/streamprofiles.h" // [fork]
 #include "fork/streamstats.h" // [fork]
 
@@ -2168,10 +2169,20 @@ void Session::exec()
     // Switch to async logging mode when we enter the SDL loop
     StreamUtils::enterAsyncLoggingMode();
 
+    // [fork] Controller latency: no timer coalescing or App Nap while streaming, and the main run
+    // loop's busy passes (time SDL can't read controllers) go to the gamepad log (gamepadhealth.h)
+    MacIntegration::beginStreamActivity();
+    MacIntegration::startRunLoopProbe([this](double busyMs) {
+        if (m_InputHandler != nullptr) {
+            m_InputHandler->forkRunLoopBusy(busyMs);
+        }
+    });
+
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
     SDL_Event event;
     for (;;) {
+        m_InputHandler->forkLoopWaiting(); // [fork]
 #if SDL_VERSION_ATLEAST(2, 0, 18) && !defined(STEAM_LINK)
         // SDL 2.0.18 has a proper wait event implementation that uses platform
         // support to block on events rather than polling on Windows, macOS, X11,
@@ -2183,6 +2194,7 @@ void Session::exec()
         // issues that could cause indefinite timeouts, delayed joystick detection,
         // and other problems.
         if (!SDL_WaitEventTimeout(&event, 1000)) {
+            m_InputHandler->forkLoopResumed(); // [fork]
             presence.runCallbacks();
             continue;
         }
@@ -2203,6 +2215,7 @@ void Session::exec()
             continue;
         }
 #endif
+        m_InputHandler->forkLoopResumed(); // [fork]
         forkExtensions.handleEvent(event); // [fork]
 
         // [fork] A helper only shows video; its input never reaches the host (forkhelper.*)
@@ -2481,8 +2494,9 @@ void Session::exec()
             break;
         case SDL_CONTROLLERBUTTONDOWN:
         case SDL_CONTROLLERBUTTONUP:
-            presence.runCallbacks();
+            // [fork] The button goes to the PC first, then Discord's callbacks
             m_InputHandler->handleControllerButtonEvent(&event.cbutton);
+            presence.runCallbacks();
             break;
 #if SDL_VERSION_ATLEAST(2, 0, 14)
         case SDL_CONTROLLERSENSORUPDATE:
@@ -2525,6 +2539,8 @@ void Session::exec()
 DispatchDeferredCleanup:
     // [fork] A multi-display stream's other displays end with this one, before SDL shuts down
     forkExtensions.stopDisplayGroup();
+    MacIntegration::stopRunLoopProbe(); // [fork] before the input handler goes
+    MacIntegration::endStreamActivity(); // [fork]
 
     // Switch back to synchronous logging mode
     StreamUtils::exitAsyncLoggingMode();
