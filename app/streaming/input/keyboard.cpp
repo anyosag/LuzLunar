@@ -4,6 +4,9 @@
 #include "SDL_compat.h"
 #include "fork/forkinput.h" // [fork]
 
+#include <string.h>
+#include <utility>
+
 #define VK_0 0x30
 #define VK_A 0x41
 

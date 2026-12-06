@@ -8,6 +8,9 @@
 
 #include <QtMath>
 
+#include <algorithm>
+#include <stdlib.h>
+#include <string.h>
 #include <cstdio>
 #include <string>
 
@@ -38,11 +41,14 @@ static std::string forkInputStatsLine()
     return line;
 }
 
-// [fork] Holds SDL's joystick lock for a scope. sdl2-compat keeps the device index list in a
+// [fork] Holds SDL_LockJoysticks() for a scope. sdl2-compat keeps the device index list in a
 // global it frees and rebuilds when a device comes or goes (SDL_NumJoysticks(), called from its
 // event filter on whichever thread pushed the event); with the gamepad thread on
-// (forkinputthread.h) that's not the main thread. SDL detects devices with this lock held
-// (SDL_UpdateJoysticks()), so a device index looked up under it stays valid. It's recursive
+// (forkinputthread.h) that's that thread, inside its SDL_JoystickUpdate(). In sdl2-compat this
+// lock is a mutex of its own (joystick_lock), not SDL3's joystick lock, and nothing in it takes it
+// by itself: the gamepad thread holds it around each update, so a device index looked up under it
+// stays valid. The main thread's own updates rebuild the list on the main thread, and SDL3 runs
+// device detection under its own lock, so the two threads never rebuild it at once. Recursive
 struct ForkJoystickLock {
     ForkJoystickLock() { SDL_LockJoysticks(); }
     ~ForkJoystickLock() { SDL_UnlockJoysticks(); }

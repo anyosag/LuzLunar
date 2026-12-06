@@ -10,6 +10,8 @@
 #include <streaming/session.h>
 #include "fork/forkvideoscaling.h" // [fork]
 
+#include <QtGlobal>
+
 #include <mach/mach_time.h>
 #import <Cocoa/Cocoa.h>
 #import <VideoToolbox/VideoToolbox.h>

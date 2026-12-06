@@ -8,7 +8,7 @@ import shutil
 
 ORGANIZATION = "moonlight-stream"
 PREBUILT_REPO = "moonlight-qt-deps"
-TAG = "v20.1"
+TAG = "v22"
 
 # SHA-256 of each prebuilt archive. Release assets can be replaced after they're published, so a
 # download that doesn't match isn't used. Add the hashes here when changing TAG.
@@ -17,6 +17,8 @@ SHA256 = {
     ("v19", "steamlink.zip"): "b8f6f1d3efe936bcf0bea779da4e143394d166285821e0483b6f6f2fb4dd2de8",
     ("v20.1", "macos-universal.zip"): "f2fa71f9efeee3a9e5358ad4b9aac34f294a1626ad0ec288a421ba7dc98028de",
     ("v20.1", "steamlink.zip"): "95887ef5cff13c0082cb2c0bd84ccbc3f11648a6e46ee49f118b164c94e3e8f6",
+    ("v22", "macos-universal.zip"): "18c017f0c8f6113c9ee75319355cf9ff5142d6344cd1b640193600096d916771",
+    ("v22", "steamlink.zip"): "8732c01e422c150e3a26bf2050f8bf8f4d921216f0795221c64e3700510453dc",
 }
 
 def get_platform_config():

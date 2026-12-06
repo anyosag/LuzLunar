@@ -35,7 +35,11 @@ void ForkInputThread::run()
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     while (!m_Stop.load(std::memory_order_relaxed)) {
+        // The main thread's lookups by device index hold this too (ForkJoystickLock in
+        // gamepad.cpp): an update can rebuild sdl2-compat's device list, here on this thread
+        SDL_LockJoysticks();
         SDL_JoystickUpdate();
+        SDL_UnlockJoysticks();
         if (m_OpenGamepads.load(std::memory_order_relaxed) > 0) {
             std::this_thread::sleep_for(std::chrono::microseconds(k_IntervalUs));
         }

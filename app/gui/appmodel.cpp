@@ -3,6 +3,8 @@
 #include "fork/forkmultidisplay.h" // [fork]
 #include "fork/streamprofiles.h" // [fork]
 
+#include <utility>
+
 AppModel::AppModel(QObject *parent)
     : QAbstractListModel(parent)
 {

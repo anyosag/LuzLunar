@@ -1,3 +1,5 @@
+#pragma once
+
 #include "backend/boxartmanager.h" // [fork]
 #include "backend/computermanager.h"
 #include "streaming/session.h"

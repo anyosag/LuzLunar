@@ -5,6 +5,9 @@
 
 #include "SDL_compat.h"
 
+#include <QSet>
+#include <QStringList>
+
 #include "fork/gamepadhealth.h" // [fork]
 
 #include <atomic> // [fork]
