@@ -22,11 +22,15 @@ set -euo pipefail
 SOURCE_ROOT=${1:?usage: build-sdl3-libusb.sh <SOURCE_ROOT>}
 DEPS_LIB="$SOURCE_ROOT/libs/mac/lib"
 
-# Pinned sources. SDL must be the release the prebuilt libSDL3.dylib is (checked below), so the
-# headers in libs/mac/include and sdl2-compat match it.
-SDL_VERSION=3.4.20
-SDL_URL="https://github.com/libsdl-org/SDL/releases/download/release-$SDL_VERSION/SDL3-$SDL_VERSION.tar.gz"
-SDL_SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
+# Pinned sources. SDL must be the build the prebuilt libSDL3.dylib is (checked below), so the
+# headers in libs/mac/include and sdl2-compat match it. moonlight-qt-deps builds SDL from its SDL
+# submodule, which since v22 is a commit on release-3.4.x between releases (3.4.21 is SDL's
+# version for development after 3.4.20), so SDL is fetched by that commit with git: the commit ID
+# pins the content as a tarball's SHA-256 would. It's the deps repository's submodule commit at
+# its tag (git -C moonlight-qt-deps submodule status SDL)
+SDL_VERSION=3.4.21
+SDL_GIT=https://github.com/libsdl-org/SDL.git
+SDL_COMMIT=ae7dae5b630d870d02795878d0109d67c212518e
 LIBUSB_VERSION=1.0.29
 LIBUSB_URL="https://github.com/libusb/libusb/releases/download/v$LIBUSB_VERSION/libusb-$LIBUSB_VERSION.tar.bz2"
 LIBUSB_SHA256=5977fc950f8d1395ccea9bd48c06b3f808fd3c2c961b44b0c2e6e29fc3a70a85
@@ -41,16 +45,16 @@ fail()
 
 [ -f "$DEPS_LIB/libSDL3.dylib" ] || fail "No $DEPS_LIB/libSDL3.dylib: run setup-deps.py first"
 
-# The prebuilt says which release it is ("SDL-3.4.20-f00dc91"); a deps update to another SDL needs
+# The prebuilt says which build it is ("SDL-3.4.21-ae7dae5"); a deps update to another SDL needs
 # this script's pins updated with it
 PREBUILT=$(grep -a -o -m1 -E 'SDL-3\.[0-9]+\.[0-9]+-[0-9a-f]+' "$DEPS_LIB/libSDL3.dylib" || true)
 case "$PREBUILT" in
-  "SDL-$SDL_VERSION-"*) ;;
-  *) fail "moonlight-qt-deps' libSDL3.dylib is '$PREBUILT', not SDL $SDL_VERSION: update SDL_VERSION and SDL_SHA256 here" ;;
+  "SDL-$SDL_VERSION-${SDL_COMMIT:0:7}") ;;
+  *) fail "moonlight-qt-deps' libSDL3.dylib is '$PREBUILT', not SDL-$SDL_VERSION-${SDL_COMMIT:0:7}: update SDL_VERSION and SDL_COMMIT here" ;;
 esac
 
 CACHE_ROOT=${LUZLUNAR_SDL_CACHE:-$HOME/Library/Caches/LuzLunar-sdl3}
-KEY="sdl-$SDL_VERSION-libusb-$LIBUSB_VERSION-$(shasum -a 256 "$0" | cut -c1-12)"
+KEY="sdl-$SDL_VERSION-${SDL_COMMIT:0:12}-libusb-$LIBUSB_VERSION-$(shasum -a 256 "$0" | cut -c1-12)"
 CACHED="$CACHE_ROOT/$KEY/libSDL3.dylib"
 
 if [ ! -f "$CACHED" ]; then
@@ -64,7 +68,11 @@ if [ ! -f "$CACHED" ]; then
     echo "$3  $2" | shasum -a 256 -c - >/dev/null || fail "$2 doesn't match its pinned SHA-256"
   }
   fetch "$LIBUSB_URL" "$WORK/libusb.tar.bz2" "$LIBUSB_SHA256"
-  fetch "$SDL_URL" "$WORK/sdl.tar.gz" "$SDL_SHA256"
+  # Only that commit, without history; the check after it is what makes it the pinned source
+  git init -q "$WORK/sdl-src"
+  git -C "$WORK/sdl-src" fetch -q --depth 1 "$SDL_GIT" "$SDL_COMMIT" || fail "Couldn't fetch SDL $SDL_COMMIT"
+  git -C "$WORK/sdl-src" checkout -q --detach FETCH_HEAD
+  [ "$(git -C "$WORK/sdl-src" rev-parse HEAD)" = "$SDL_COMMIT" ] || fail "SDL's checkout isn't $SDL_COMMIT"
 
   echo "[sdl3-libusb] Building libusb $LIBUSB_VERSION (static, $ARCHS, macOS $MACOS_MIN)"
   tar -xjf "$WORK/libusb.tar.bz2" -C "$WORK"
@@ -78,13 +86,12 @@ if [ ! -f "$CACHED" ]; then
   ) || fail "libusb didn't build"
 
   echo "[sdl3-libusb] Building SDL $SDL_VERSION with libusb"
-  tar -xzf "$WORK/sdl.tar.gz" -C "$WORK"
   # moonlight-qt-deps' build-sdl.sh, with libusb on and linked statically. The library and header
   # are given outright, so a Homebrew libusb on this machine isn't picked up; LibUSB_LINK_LIBRARIES
   # adds what libusb's own pkg-config Libs.private has on macOS (configure.ac), since a static
   # libusb doesn't bring its frameworks along
   PKG_CONFIG_LIBDIR="$WORK/libusb-install/lib/pkgconfig" PKG_CONFIG_PATH="$WORK/libusb-install/lib/pkgconfig" \
-  cmake -S "$WORK/SDL3-$SDL_VERSION" -B "$WORK/sdl-build" \
+  cmake -S "$WORK/sdl-src" -B "$WORK/sdl-build" \
     -DSDL_INSTALL_DOCS=OFF -DSDL_TEST_LIBRARY=OFF \
     -DSDL_HIDAPI_LIBUSB=ON -DSDL_HIDAPI_LIBUSB_SHARED=OFF \
     -DLibUSB_LIBRARY="$WORK/libusb-install/lib/libusb-1.0.a" \

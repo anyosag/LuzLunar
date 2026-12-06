@@ -13,6 +13,8 @@ $Sha256 = @{
     "v19/windows-ARM64.zip" = "ac606be421c8bf14e94128ea2116d3257a425c3d6fa102cd92bbd017f56647e2"
     "v20.1/windows-x64.zip" = "5fc9f15fc61d8346ec44981127a39f3fe546afec1d7bc7858218eba2e3b0c646"
     "v20.1/windows-ARM64.zip" = "0bf846fb960052b3f4ae4a0a71436cbc24c8b90a2dca28cc3212798792568fe4"
+    "v22/windows-x64.zip" = "7b45f00109d90c24afd68d63568924f25a735627b542f6dd21657da7c7024fa2"
+    "v22/windows-ARM64.zip" = "e90d061af95bfbbe099f26e9e1ddc638e72cc1add708ea5a371fe6e6bc40b4d9"
 }
 
 if (Test-Path $TargetDir) {
