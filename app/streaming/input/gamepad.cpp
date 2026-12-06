@@ -29,14 +29,26 @@ static std::string forkInputStatsLine()
     snprintf(line, sizeof(line),
              "to the network: %u packets (%u updates folded into queued ones), queued avg %.0f max %u us, "
              "sending avg %.0f max %u us, %u of %u mouse batching waits skipped for a controller packet, "
-             "%u send-window waits, %u slow sends, %u ENet resends so far, round trip %s",
+             "%u send-window waits, %u slow sends, %u ENet resends, round trip %s",
              s.controllerPacketsSent, s.controllerPacketsCoalesced,
              s.controllerPacketsSent ? (double)s.controllerQueueUsTotal / s.controllerPacketsSent : 0.0, s.controllerQueueUsMax,
              s.controllerPacketsSent ? (double)s.controllerSendUsTotal / s.controllerPacketsSent : 0.0, s.controllerSendUsMax,
-             s.batchingSleepsBlocking, s.batchingSleeps, s.backpressureWaits, s.slowSends, s.enetPacketsLost,
+             s.batchingSleepsBlocking, s.batchingSleeps, s.backpressureWaits, s.slowSends, s.enetResends,
              haveRtt ? (std::to_string(rtt) + " ms, variance " + std::to_string(rttVariance) + " ms").c_str() : "unknown");
     return line;
 }
+
+// [fork] Holds SDL's joystick lock for a scope. sdl2-compat keeps the device index list in a
+// global it frees and rebuilds when a device comes or goes (SDL_NumJoysticks(), called from its
+// event filter on whichever thread pushed the event); with the gamepad thread on
+// (forkinputthread.h) that's not the main thread. SDL detects devices with this lock held
+// (SDL_UpdateJoysticks()), so a device index looked up under it stays valid. It's recursive
+struct ForkJoystickLock {
+    ForkJoystickLock() { SDL_LockJoysticks(); }
+    ~ForkJoystickLock() { SDL_UnlockJoysticks(); }
+    ForkJoystickLock(const ForkJoystickLock&) = delete;
+    ForkJoystickLock& operator=(const ForkJoystickLock&) = delete;
+};
 
 void SdlInputHandler::forkGamepadHealthTick(double nowMs)
 {
@@ -51,15 +63,29 @@ void SdlInputHandler::forkGamepadHealthTick(double nowMs)
 
 void SdlInputHandler::forkLoopWaiting()
 {
+    double now = forkNowMs();
     if (m_ForkLoopResumedMs >= 0) {
-        m_ForkGamepadHealth.loopTurn(forkNowMs() - m_ForkLoopResumedMs);
+        m_ForkGamepadHealth.loopTurn(now - m_ForkLoopResumedMs);
     }
+    // Here, with the events handled and the loop about to wait, rather than when it wakes: the
+    // report's few microseconds then never hold up the event that woke it
+    forkGamepadHealthTick(now);
 }
 
 void SdlInputHandler::forkLoopResumed()
 {
     m_ForkLoopResumedMs = forkNowMs();
-    forkGamepadHealthTick(m_ForkLoopResumedMs);
+}
+
+void SdlInputHandler::forkCountOpenGamepads()
+{
+    int open = 0;
+    for (int i = 0; i < MAX_GAMEPADS; i++) {
+        if (m_GamepadState[i].controller != nullptr) {
+            open++;
+        }
+    }
+    m_ForkOpenGamepads.store(open, std::memory_order_relaxed);
 }
 
 void SdlInputHandler::forkRunLoopBusy(double busyMs)
@@ -285,7 +311,35 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
     double forkLagMs = (double)(int32_t)(SDL_GetTicks() - event->timestamp); // signed: a hair ahead isn't 49 days
     int forkFolded = 0;
 
-    // Batch all pending axis motion events for this gamepad to save CPU time
+    // Batch all pending axis motion events for this gamepad to save CPU time. [fork] How many:
+    // the queued axis events of this gamepad before anything else, looking past the raw joystick
+    // events SDL3 queues between them (GamepadHealth::axisEventsToFold()). Upstream peeked by
+    // type, which reached past a queued button to a later report's axes and sent them first
+    SDL_Event queued[GamepadHealth::k_FoldPeek];
+    int foldable = 0;
+    {
+        int peeked = SDL_PeepEvents(queued, GamepadHealth::k_FoldPeek, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT);
+        GamepadHealth::QueuedKind kinds[GamepadHealth::k_FoldPeek];
+        for (int i = 0; i < peeked; i++) {
+            switch (queued[i].type) {
+            case SDL_CONTROLLERAXISMOTION:
+                kinds[i] = { GamepadHealth::QueuedKind::GamepadAxis, (int)queued[i].caxis.which };
+                break;
+            case SDL_JOYAXISMOTION:
+            case SDL_JOYBALLMOTION:
+            case SDL_JOYHATMOTION:
+            case SDL_JOYBUTTONDOWN:
+            case SDL_JOYBUTTONUP:
+                kinds[i] = { GamepadHealth::QueuedKind::RawJoystick, -1 };
+                break;
+            default:
+                kinds[i] = { GamepadHealth::QueuedKind::Other, -1 };
+                break;
+            }
+        }
+        foldable = GamepadHealth::axisEventsToFold(kinds, qMax(peeked, 0), (int)gameControllerId);
+    }
+
     SDL_Event nextEvent;
     bool dirty = false;
     for (;;) {
@@ -321,21 +375,13 @@ void SdlInputHandler::handleControllerAxisEvent(SDL_ControllerAxisEvent* event)
                 return;
         }
 
-        // Check for another event to batch with. [fork] Only the event at the head of the queue:
-        // upstream peeked by type, which reached past a queued button event to a later report's
-        // axes, and sent them before the button (GamepadHealth::foldsIntoAxisSend())
-        if (SDL_PeepEvents(&nextEvent, 1, SDL_PEEKEVENT, SDL_FIRSTEVENT, SDL_LASTEVENT) <= 0 ||
-            !GamepadHealth::foldsIntoAxisSend(nextEvent.type == SDL_CONTROLLERAXISMOTION,
-                                              nextEvent.type == SDL_CONTROLLERAXISMOTION ? (int)nextEvent.caxis.which : -1,
-                                              (int)gameControllerId)) {
-            // Stop batching at anything else, including a different gamepad's axis
+        // Take the next one to batch: the first queued controller axis event is the next of the
+        // ones counted, since nothing before them is another controller axis event
+        if (forkFolded == foldable ||
+            SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERAXISMOTION) <= 0) {
             break;
         }
-
         event = &nextEvent.caxis;
-
-        // Remove the next event to batch
-        SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERAXISMOTION);
         forkFolded++; // [fork]
     }
 
@@ -584,6 +630,12 @@ void SdlInputHandler::handleJoystickBatteryEvent(SDL_JoyBatteryEvent* event)
 
 void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* event)
 {
+    // [fork] Recount the open gamepads on every way out, for the gamepad thread
+    struct ForkRecount {
+        SdlInputHandler* handler;
+        ~ForkRecount() { handler->forkCountOpenGamepads(); }
+    } forkRecount { this };
+
     GamepadState* state;
 
     if (event->type == SDL_CONTROLLERDEVICEADDED) {
@@ -594,7 +646,10 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
         char guidStr[33];
         uint32_t hapticCaps;
 
-        controller = SDL_GameControllerOpen(event->which);
+        {
+            ForkJoystickLock lock; // [fork] event->which is a device index
+            controller = SDL_GameControllerOpen(event->which);
+        }
         if (controller == NULL) {
             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
                          "Failed to open gamepad: %s",
@@ -893,6 +948,7 @@ void SdlInputHandler::handleControllerDeviceEvent(SDL_ControllerDeviceEvent* eve
 void SdlInputHandler::handleJoystickArrivalEvent(SDL_JoyDeviceEvent* event)
 {
     SDL_assert(event->type == SDL_JOYDEVICEADDED);
+    ForkJoystickLock lock; // [fork] event->which is a device index
 
     if (!SDL_IsGameController(event->which)) {
         char guidStr[33];
@@ -1131,6 +1187,7 @@ int SdlInputHandler::getAttachedGamepadMask()
     }
 
     count = mask = 0;
+    ForkJoystickLock lock; // [fork] device indexes below
     int numJoysticks = SDL_NumJoysticks();
     for (int i = 0; i < numJoysticks; i++) {
         if (SDL_IsGameController(i)) {

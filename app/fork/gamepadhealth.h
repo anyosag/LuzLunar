@@ -11,14 +11,36 @@
 // gives a line; the caller adds moonlight-common-c's figures (LiGetForkInputStats()).
 namespace GamepadHealth
 {
-    // The axis handler folds queued axis events of the same gamepad into one send. It may only
-    // take the event at the head of SDL's queue: an axis event further back belongs to a later
-    // report than a button event before it, and sending it first would put the stick ahead of
-    // the button (upstream peeked by type, which skips over the button)
-    inline bool foldsIntoAxisSend(bool headIsAxisMotion, int headGamepad, int gamepad)
+    // What sits in SDL's queue, for the axis handler's fold (axisEventsToFold())
+    struct QueuedKind {
+        enum Kind { GamepadAxis, RawJoystick, Other } kind;
+        int gamepad; // GamepadAxis only
+    };
+
+    // How many queued axis events of `gamepad` the axis handler may fold into one send. SDL3 queues
+    // each report's gamepad event just before the raw joystick event it came from (the gamepad
+    // layer is an event watcher, and SDL_PushEvent() calls watchers before queueing), so the queue
+    // reads [gamepad axis][joystick axis][gamepad axis][joystick axis]... Raw joystick input events
+    // are skipped (nothing here handles them), and the count stops at anything else: a button, a
+    // sensor or touchpad event, another gamepad's axis, a key. Nothing later is sent ahead of a
+    // button that came first, which is why it doesn't peek by type as upstream did
+    inline int axisEventsToFold(const QueuedKind* queue, int count, int gamepad)
     {
-        return headIsAxisMotion && headGamepad == gamepad;
+        int fold = 0;
+        for (int i = 0; i < count; i++) {
+            if (queue[i].kind == QueuedKind::RawJoystick) {
+                continue;
+            }
+            if (queue[i].kind != QueuedKind::GamepadAxis || queue[i].gamepad != gamepad) {
+                break;
+            }
+            fold++;
+        }
+        return fold;
     }
+
+    // At most this many queued events are looked at for a fold
+    constexpr int k_FoldPeek = 32;
 
     // A gap this long between gamepad events is the player not touching the pad, not a delay
     constexpr double k_IdleGapMs = 100;

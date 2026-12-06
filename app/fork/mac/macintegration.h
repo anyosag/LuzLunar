@@ -61,7 +61,8 @@ namespace MacIntegration
 
     // A stream is running: macOS shouldn't coalesce the app's timers or put it in App Nap, which
     // would stretch SDL's 1 ms controller reads (NSActivityLatencyCritical). Not in Low Power Mode,
-    // where saving power wins. Begin and end nest by count, from the stream's thread
+    // where saving power wins: it's dropped and taken again as Low Power Mode goes on and off during
+    // the stream. Begin and end nest by count, from the stream's (the main) thread
     void beginStreamActivity();
     void endStreamActivity();
 

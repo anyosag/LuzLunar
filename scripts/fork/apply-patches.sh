@@ -6,8 +6,9 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 
-# patches/<name>:<the submodule they apply to>
-targets="moonlight-common-c:moonlight-common-c/moonlight-common-c"
+# patches/<name>:<the submodule they apply to>. ENet is moonlight-common-c's own submodule, so its
+# patches are a target of their own (moonlight-common-c's patches depend on them: apply it first)
+targets="moonlight-common-c-enet:moonlight-common-c/moonlight-common-c/enet moonlight-common-c:moonlight-common-c/moonlight-common-c"
 
 status=0
 for target in $targets; do

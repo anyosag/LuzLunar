@@ -7,6 +7,8 @@
 
 #include "fork/gamepadhealth.h" // [fork]
 
+#include <atomic> // [fork]
+
 struct GamepadState {
     SDL_GameController* controller;
     SDL_JoystickID jsId;
@@ -182,6 +184,11 @@ public:
     void forkLoopResumed();
     void forkRunLoopBusy(double busyMs);
 
+    // [fork] How many gamepads are open, for the gamepad thread (forkinputthread.h), which idles
+    // while there are none. Kept by forkCountOpenGamepads() on the main thread
+    const std::atomic<int>& forkOpenGamepads() const { return m_ForkOpenGamepads; }
+    void forkCountOpenGamepads();
+
 private:
     enum KeyCombo {
         KeyComboQuit,
@@ -252,6 +259,7 @@ private:
     GamepadState m_GamepadState[MAX_GAMEPADS];
     GamepadHealth::Monitor m_ForkGamepadHealth; // [fork]
     double m_ForkLoopResumedMs = -1; // [fork]
+    std::atomic<int> m_ForkOpenGamepads { 0 }; // [fork] forkOpenGamepads()
     void forkGamepadHealthTick(double nowMs); // [fork]
     QSet<uint32_t> m_KeysDown;
     bool m_FakeMouseCaptureActive;

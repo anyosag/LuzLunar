@@ -1,0 +1,36 @@
+diff --git a/include/enet/enet.h b/include/enet/enet.h
+index 1be3c47..3aa53b5 100644
+--- a/include/enet/enet.h
++++ b/include/enet/enet.h
+@@ -289,6 +289,7 @@ typedef struct _ENetPeer
+    enet_uint32   packetLossEpoch;
+    enet_uint32   packetsSent;
+    enet_uint32   packetsLost;
++   enet_uint32   forkResends;        /**< LuzLunar's patch: reliable packets resent after a timeout, never reset but by enet_peer_reset() (packetsLost restarts every loss epoch) */
+    enet_uint32   packetLoss;          /**< mean packet loss of reliable packets as a ratio with respect to the constant ENET_PEER_PACKET_LOSS_SCALE */
+    enet_uint32   packetLossVariance;
+    enet_uint32   packetThrottle;
+diff --git a/peer.c b/peer.c
+index a7ac012..dcf3ae4 100644
+--- a/peer.c
++++ b/peer.c
+@@ -401,6 +401,7 @@ enet_peer_reset (ENetPeer * peer)
+     peer -> packetLossEpoch = 0;
+     peer -> packetsSent = 0;
+     peer -> packetsLost = 0;
++    peer -> forkResends = 0; /* LuzLunar's patch */
+     peer -> packetLoss = 0;
+     peer -> packetLossVariance = 0;
+     peer -> packetThrottle = ENET_PEER_DEFAULT_PACKET_THROTTLE;
+diff --git a/protocol.c b/protocol.c
+index 1fa4de0..66f8bc7 100644
+--- a/protocol.c
++++ b/protocol.c
+@@ -1379,6 +1379,7 @@ enet_protocol_check_timeouts (ENetHost * host, ENetPeer * peer, ENetEvent * even
+        }
+ 
+        ++ peer -> packetsLost;
++       ++ peer -> forkResends; /* LuzLunar's patch */
+ 
+        roundTripTimeout = peer -> roundTripTime + ENET_MIN (peer -> roundTripTime, 4 * ENET_MAX (1, peer -> roundTripTimeVariance));
+        roundTripTimeout = ENET_MIN (roundTripTimeout, peer->timeoutMaximum / 5);
