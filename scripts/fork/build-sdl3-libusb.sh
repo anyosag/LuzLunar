@@ -15,6 +15,9 @@
 # <SOURCE_ROOT>/libs/mac/lib/libSDL3.dylib. A finished build is kept in LUZLUNAR_SDL_CACHE (default
 # ~/Library/Caches/LuzLunar-sdl3) under a key of the versions and this script, and reused.
 set -euo pipefail
+# With pipefail, never pipe a tool into a grep that stops early (-q, -m): the tool gets SIGPIPE and
+# the pipeline fails though grep matched. The checks below read whole outputs instead (grep -c, or
+# grep on the file itself)
 
 SOURCE_ROOT=${1:?usage: build-sdl3-libusb.sh <SOURCE_ROOT>}
 DEPS_LIB="$SOURCE_ROOT/libs/mac/lib"
@@ -40,7 +43,7 @@ fail()
 
 # The prebuilt says which release it is ("SDL-3.4.20-f00dc91"); a deps update to another SDL needs
 # this script's pins updated with it
-PREBUILT=$(strings -a "$DEPS_LIB/libSDL3.dylib" | grep -m1 -E '^SDL-3\.[0-9]+\.[0-9]+' || true)
+PREBUILT=$(grep -a -o -m1 -E 'SDL-3\.[0-9]+\.[0-9]+-[0-9a-f]+' "$DEPS_LIB/libSDL3.dylib" || true)
 case "$PREBUILT" in
   "SDL-$SDL_VERSION-"*) ;;
   *) fail "moonlight-qt-deps' libSDL3.dylib is '$PREBUILT', not SDL $SDL_VERSION: update SDL_VERSION and SDL_SHA256 here" ;;
@@ -100,12 +103,16 @@ if [ ! -f "$CACHED" ]; then
   install_name_tool -id @rpath/libSDL3.dylib "$BUILT"
 
   # libusb is inside, not a dylib the app would have to carry
-  if otool -L "$BUILT" | grep -qi usb; then
+  LINKED=$(otool -L "$BUILT")
+  if [ "$(grep -ci usb <<<"$LINKED" || true)" -gt 0 ]; then
     fail "libSDL3.dylib links a libusb dylib instead of containing it"
   fi
   # A static library's code is only linked in when something calls it, so libusb_init here means
   # SDL was built to use libusb, not just pointed at it
-  nm -arch arm64 "$BUILT" 2>/dev/null | grep -q "libusb_init" || fail "libSDL3.dylib has no libusb in it: SDL's CMake didn't take it"
+  SYMBOLS=$(nm -arch arm64 "$BUILT" 2>/dev/null || true)
+  FOUND=$(grep -c "libusb_init" <<<"$SYMBOLS" || true)
+  echo "[sdl3-libusb] $(grep -c "libusb_" <<<"$SYMBOLS" || true) libusb symbols in the arm64 slice, libusb_init among them: $FOUND"
+  [ "$FOUND" -gt 0 ] || fail "libSDL3.dylib has no libusb in it: SDL's CMake didn't take it"
 
   mkdir -p "$(dirname "$CACHED")"
   cp "$BUILT" "$CACHED.tmp" && mv "$CACHED.tmp" "$CACHED"
