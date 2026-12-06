@@ -1,0 +1,260 @@
+diff --git a/src/ControlStream.c b/src/ControlStream.c
+index 805b294..4438fbd 100644
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -129,6 +129,11 @@ static uint64_t firstFrameTimeMs;
+ static atomic_uint lastEnetRtt;
+ static atomic_uint lastEnetRttVariance;
+ 
++// LuzLunar's patch: for LiGetForkInputStats()
++static atomic_uint forkBackpressureWaits;
++static atomic_uint forkSlowSends;
++static atomic_uint forkLastPacketsLost;
++
+ static LINKED_BLOCKING_QUEUE referenceFrameControlQueue;
+ static LINKED_BLOCKING_QUEUE frameFecStatusQueue;
+ static LINKED_BLOCKING_QUEUE asyncCallbackQueue;
+@@ -943,6 +948,7 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
+                 }
+ 
+                 // Release the lock before sleeping to allow another thread to send/receive
++                atomic_fetch_add_explicit(&forkBackpressureWaits, 1, memory_order_relaxed); // LuzLunar's patch
+                 PltUnlockMutex(&enetMutex);
+                 PltSleepMs(1);
+                 PltLockMutex(&enetMutex);
+@@ -952,6 +958,7 @@ static bool sendMessageEnet(short ptype, unsigned int paylen, const void* payloa
+             }
+ 
+             if (err >= 0 && peer->state == ENET_PEER_STATE_CONNECTED && !packetFreed && !isPacketSentWaitingForAck(enetPacket)) {
++                atomic_fetch_add_explicit(&forkSlowSends, 1, memory_order_relaxed); // LuzLunar's patch
+                 Limelog("Control message took over 10 ms to send (net latency: %u ms | packet loss: %f%%)\n",
+                         peer->roundTripTime, peer->packetLoss / (float)ENET_PEER_PACKET_LOSS_SCALE);
+             }
+@@ -1955,6 +1962,26 @@ bool isControlDataInTransit(void) {
+     return ret;
+ }
+ 
++// LuzLunar's patch: the control stream's part of LiGetForkInputStats()
++void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* packetsLost, bool reset) {
++    // Like LiGetEstimatedRttInfo(): only when nobody is using ENet right now, else the last value
++    if (PltTryLockMutex(&enetMutex)) {
++        if (peer != NULL && peer->state == ENET_PEER_STATE_CONNECTED) {
++            atomic_store_explicit(&forkLastPacketsLost, peer->packetsLost, memory_order_relaxed);
++        }
++        PltUnlockMutex(&enetMutex);
++    }
++    *packetsLost = atomic_load_explicit(&forkLastPacketsLost, memory_order_relaxed);
++    if (reset) {
++        *backpressureWaits = atomic_exchange_explicit(&forkBackpressureWaits, 0, memory_order_relaxed);
++        *slowSends = atomic_exchange_explicit(&forkSlowSends, 0, memory_order_relaxed);
++    }
++    else {
++        *backpressureWaits = atomic_load_explicit(&forkBackpressureWaits, memory_order_relaxed);
++        *slowSends = atomic_load_explicit(&forkSlowSends, memory_order_relaxed);
++    }
++}
++
+ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance) {
+     // Opportunistically update the cached RTT stats if nobody is using ENet right now
+     if (PltTryLockMutex(&enetMutex)) {
+diff --git a/src/InputStream.c b/src/InputStream.c
+index 9b557a2..9dc5c13 100644
+--- a/src/InputStream.c
++++ b/src/InputStream.c
+@@ -56,6 +56,9 @@ typedef struct _PACKET_HOLDER {
+     int relMouseDeltaX;
+     int relMouseDeltaY;
+ 
++    // LuzLunar's patch: when a controller packet was queued, for LiGetForkInputStats()
++    uint64_t forkEnqueuedUs;
++
+     // The union must be the last member since we abuse the NV_UNICODE_PACKET
+     // text field to store variable length data which gets split before being
+     // sent to the host.
+@@ -82,6 +85,46 @@ typedef struct _PACKET_HOLDER {
+ 
+ static PLT_MUTEX batchedInputMutex;
+ static PPACKET_HOLDER currentQueuedControllerPacket[MAX_GAMEPADS];
++
++// LuzLunar's patch: what controller packets went through on their way out, for the client's log
++// (LiGetForkInputStats()). Counted on the send thread, except coalescing (the caller's thread)
++static _Atomic uint32_t forkControllerSent;
++static _Atomic uint32_t forkControllerCoalesced;
++static _Atomic uint64_t forkControllerQueueUs;
++static _Atomic uint32_t forkControllerQueueMaxUs;
++static _Atomic uint64_t forkControllerSendUs;
++static _Atomic uint32_t forkControllerSendMaxUs;
++static _Atomic uint32_t forkBatchingSleeps;
++static _Atomic uint32_t forkBatchingSleepsBlocking;
++
++static void forkAtomicMax(_Atomic uint32_t* target, uint32_t value) {
++    uint32_t current = atomic_load_explicit(target, memory_order_relaxed);
++    while (value > current &&
++           !atomic_compare_exchange_weak_explicit(target, &current, value, memory_order_relaxed, memory_order_relaxed)) {
++    }
++}
++
++// Whether a controller packet is waiting in the queue (it sits behind whatever is being sent)
++static bool forkControllerPacketQueued(void) {
++    bool queued = false;
++    PltLockMutex(&batchedInputMutex);
++    for (int i = 0; i < MAX_GAMEPADS; i++) {
++        if (currentQueuedControllerPacket[i] != NULL) {
++            queued = true;
++            break;
++        }
++    }
++    PltUnlockMutex(&batchedInputMutex);
++    return queued;
++}
++
++// A mouse or pen batching sleep is about to happen: counted, and whether a controller packet waits on it
++static void forkNoteBatchingSleep(void) {
++    atomic_fetch_add_explicit(&forkBatchingSleeps, 1, memory_order_relaxed);
++    if (forkControllerPacketQueued()) {
++        atomic_fetch_add_explicit(&forkBatchingSleepsBlocking, 1, memory_order_relaxed);
++    }
++}
+ static PPACKET_HOLDER currentQueuedRelativeMousePacket;
+ static PPACKET_HOLDER currentQueuedAbsoluteMousePacket;
+ static struct {
+@@ -376,6 +419,9 @@ static void inputSendThreadProc(void* context) {
+             return;
+         }
+ 
++        // LuzLunar's patch: when the send thread took a controller packet (0 for other packets)
++        uint64_t forkPickupUs = 0;
++
+         // If it's a multi-controller packet, latch it by clearing currentQueuedControllerPacket.
+         // This will prevent another thread from batching additional data into it while we're
+         // trying to send it.
+@@ -393,6 +439,14 @@ static void inputSendThreadProc(void* context) {
+             }
+ 
+             PltUnlockMutex(&batchedInputMutex);
++
++            // LuzLunar's patch: how long it waited in the queue
++            forkPickupUs = PltGetMicroseconds();
++            if (holder->forkEnqueuedUs != 0 && forkPickupUs >= holder->forkEnqueuedUs) {
++                uint64_t waitUs = forkPickupUs - holder->forkEnqueuedUs;
++                atomic_fetch_add_explicit(&forkControllerQueueUs, waitUs, memory_order_relaxed);
++                forkAtomicMax(&forkControllerQueueMaxUs, (uint32_t)(waitUs > UINT32_MAX ? UINT32_MAX : waitUs));
++            }
+         }
+         // If it's a relative mouse move packet, we can do batching
+         else if (holder->packet.header.magic == relMouseMagicLE) {
+@@ -400,6 +454,7 @@ static void inputSendThreadProc(void* context) {
+ 
+             // Delay for batching if required
+             if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
++                forkNoteBatchingSleep(); // LuzLunar's patch
+                 flushInputOnControlStream();
+                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
+                 now = PltGetMillis();
+@@ -470,6 +525,7 @@ static void inputSendThreadProc(void* context) {
+ 
+             // Delay for batching if required
+             if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
++                forkNoteBatchingSleep(); // LuzLunar's patch
+                 flushInputOnControlStream();
+                 PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
+                 now = PltGetMillis();
+@@ -491,6 +547,7 @@ static void inputSendThreadProc(void* context) {
+ 
+             // Delay for batching if required
+             if (now < lastPenPacketTime + PEN_BATCHING_INTERVAL_MS) {
++                forkNoteBatchingSleep(); // LuzLunar's patch
+                 flushInputOnControlStream();
+                 PltSleepMs((uint32_t)(lastPenPacketTime + PEN_BATCHING_INTERVAL_MS - now));
+                 now = PltGetMillis();
+@@ -650,6 +707,14 @@ static void inputSendThreadProc(void* context) {
+             return;
+         }
+ 
++        // LuzLunar's patch: how long sending it took (encryption, ENet, any wait for its send window)
++        if (forkPickupUs != 0) {
++            uint64_t sendUs = PltGetMicroseconds() - forkPickupUs;
++            atomic_fetch_add_explicit(&forkControllerSent, 1, memory_order_relaxed);
++            atomic_fetch_add_explicit(&forkControllerSendUs, sendUs, memory_order_relaxed);
++            forkAtomicMax(&forkControllerSendMaxUs, (uint32_t)(sendUs > UINT32_MAX ? UINT32_MAX : sendUs));
++        }
++
+         freePacketHolder(holder);
+     }
+ }
+@@ -1215,6 +1280,11 @@ static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t active
+         if (enqueueHolder) {
+             // Make this new packet holder the current enqueued packet
+             currentQueuedControllerPacket[controllerNumber] = holder;
++            holder->forkEnqueuedUs = PltGetMicroseconds(); // LuzLunar's patch
++        }
++        else {
++            // LuzLunar's patch: folded into the packet still queued
++            atomic_fetch_add_explicit(&forkControllerCoalesced, 1, memory_order_relaxed);
+         }
+     }
+ 
+@@ -1773,3 +1843,19 @@ int LiSendControllerBatteryEvent(uint8_t controllerNumber, uint8_t batteryState,
+ 
+     return err;
+ }
++
++// LuzLunar's patch: see Limelight.h
++void LiGetForkInputStats(PFORK_INPUT_STATS stats, bool reset) {
++#define FORK_TAKE(var) (reset ? atomic_exchange_explicit(&(var), 0, memory_order_relaxed) \
++                              : atomic_load_explicit(&(var), memory_order_relaxed))
++    stats->controllerPacketsSent = FORK_TAKE(forkControllerSent);
++    stats->controllerPacketsCoalesced = FORK_TAKE(forkControllerCoalesced);
++    stats->controllerQueueUsTotal = FORK_TAKE(forkControllerQueueUs);
++    stats->controllerQueueUsMax = FORK_TAKE(forkControllerQueueMaxUs);
++    stats->controllerSendUsTotal = FORK_TAKE(forkControllerSendUs);
++    stats->controllerSendUsMax = FORK_TAKE(forkControllerSendMaxUs);
++    stats->batchingSleeps = FORK_TAKE(forkBatchingSleeps);
++    stats->batchingSleepsBlocking = FORK_TAKE(forkBatchingSleepsBlocking);
++#undef FORK_TAKE
++    forkGetControlStreamInputStats(&stats->backpressureWaits, &stats->slowSends, &stats->enetPacketsLost, reset);
++}
+diff --git a/src/Limelight-internal.h b/src/Limelight-internal.h
+index d41a55c..3075003 100644
+--- a/src/Limelight-internal.h
++++ b/src/Limelight-internal.h
+@@ -14,6 +14,9 @@
+ #include <enet/enet.h>
+ #include <stdatomic.h>
+ 
++// LuzLunar's patch: the control stream's part of LiGetForkInputStats()
++void forkGetControlStreamInputStats(uint32_t* backpressureWaits, uint32_t* slowSends, uint32_t* packetsLost, bool reset);
++
+ // Common globals
+ extern char* RemoteAddrString;
+ extern struct sockaddr_storage RemoteAddr;
+diff --git a/src/Limelight.h b/src/Limelight.h
+index 727e55a..288ef19 100644
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -916,6 +916,25 @@ typedef struct _RTP_AUDIO_STATS {
+ 
+ void LiGetRTPAudioStats(PRTP_AUDIO_STATS stats);
+ 
++// LuzLunar's patch: what controller packets went through between LiSendMultiControllerEvent() and
++// the network, for the client's log. Times in microseconds. With reset, the counters start over
++// (the maximums too), so each call can cover the time since the last one.
++typedef struct _FORK_INPUT_STATS {
++    uint32_t controllerPacketsSent;         // controller state packets sent
++    uint32_t controllerPacketsCoalesced;    // updates folded into a packet still in the queue
++    uint64_t controllerQueueUsTotal;        // queued -> taken by the send thread, summed
++    uint32_t controllerQueueUsMax;
++    uint64_t controllerSendUsTotal;         // taken -> handed to the network (encryption, ENet), summed
++    uint32_t controllerSendUsMax;
++    uint32_t batchingSleeps;                // mouse/pen batching sleeps on the send thread
++    uint32_t batchingSleepsBlocking;        // ... with a controller packet queued behind them
++    uint32_t backpressureWaits;             // 1 ms waits for ENet's send window, any input packet
++    uint32_t slowSends;                     // input packets that took over 10 ms to go out
++    uint32_t enetPacketsLost;               // ENet's resend timeouts so far (not reset)
++} FORK_INPUT_STATS, *PFORK_INPUT_STATS;
++
++void LiGetForkInputStats(PFORK_INPUT_STATS stats, bool reset);
++
+ // Populates a caller-supplied struct containing various statistics about the RTP video stream.
+ // Right now this is mainly used to track total video and FEC packets, as there are
+ // many video stats already implemented at a higher level in moonlight-qt.
