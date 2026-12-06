@@ -16,6 +16,7 @@
 #include "fork/forkstreamextensions.h" // [fork]
 #include "fork/forkvideoscaling.h" // [fork]
 #include "fork/mac/macintegration.h" // [fork]
+#include "fork/forkinputthread.h" // [fork]
 #include "fork/streamprofiles.h" // [fork]
 #include "fork/streamstats.h" // [fork]
 
@@ -2177,6 +2178,8 @@ void Session::exec()
             m_InputHandler->forkRunLoopBusy(busyMs);
         }
     });
+    // [fork] Controllers read on a thread of their own, when that's on in Settings
+    std::unique_ptr<ForkInputThread> forkInputThread = std::make_unique<ForkInputThread>();
 
     // Hijack this thread to be the SDL main thread. We have to do this
     // because we want to suspend all Qt processing until the stream is over.
@@ -2539,6 +2542,7 @@ void Session::exec()
 DispatchDeferredCleanup:
     // [fork] A multi-display stream's other displays end with this one, before SDL shuts down
     forkExtensions.stopDisplayGroup();
+    forkInputThread.reset(); // [fork] before SDL's joysticks and the input handler go
     MacIntegration::stopRunLoopProbe(); // [fork] before the input handler goes
     MacIntegration::endStreamActivity(); // [fork]
 
