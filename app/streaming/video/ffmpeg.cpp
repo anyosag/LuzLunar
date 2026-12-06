@@ -1,9 +1,14 @@
-#include <Limelight.h>
 #include "ffmpeg.h"
+#include <Limelight.h>
 #include "utils.h"
 #include "streaming/session.h"
 #include "fork/hostpacing.h" // [fork]
 #include "fork/streamstats.h" // [fork]
+
+#include <QMap>
+
+#include <stdio.h>
+#include <string.h>
 
 #include <h264_stream.h>
 

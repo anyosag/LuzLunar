@@ -4,7 +4,7 @@ $Organization = "moonlight-stream"
 $PrebuiltRepo = "moonlight-qt-deps"
 $TargetDir = Join-Path $PSScriptRoot "libs\windows"
 $Assets = @("windows-x64.zip", "windows-ARM64.zip")
-$Tag = "v20.1"
+$Tag = "v22"
 
 # SHA-256 of each prebuilt archive. Release assets can be replaced after they're published, so a
 # download that doesn't match isn't used. Add the hashes here when changing $Tag.

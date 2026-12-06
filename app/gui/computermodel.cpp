@@ -10,6 +10,7 @@
 #include "fork/wakeoutsiderules.h" // [fork]
 #include "fork/streamprofiles.h" // [fork]
 
+#include <QRunnable>
 #include <QCoreApplication> // [fork]
 #include <memory> // [fork]
 #include <QDateTime> // [fork]

@@ -4,9 +4,16 @@
 #include "fork/luzcursor.h" // [fork]
 
 #include <QUdpSocket>
+#include <QTcpSocket>
 #include <QHostInfo>
 #include <QNetworkInterface>
 #include <QNetworkProxy>
+#include <QSet>
+#include <QMap>
+#include <QDebug>
+
+#include <algorithm>
+#include <utility>
 
 #define SER_NAME "hostname"
 #define SER_UUID "uuid"

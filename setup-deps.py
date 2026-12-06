@@ -8,7 +8,7 @@ import shutil
 
 ORGANIZATION = "moonlight-stream"
 PREBUILT_REPO = "moonlight-qt-deps"
-TAG = "v20.1"
+TAG = "v22"
 
 # SHA-256 of each prebuilt archive. Release assets can be replaced after they're published, so a
 # download that doesn't match isn't used. Add the hashes here when changing TAG.

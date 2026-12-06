@@ -8,6 +8,9 @@
 
 #include <QtMath>
 
+#include <algorithm>
+#include <stdlib.h>
+#include <string.h>
 #include <cstdio>
 #include <string>
 
