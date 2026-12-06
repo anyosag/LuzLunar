@@ -17,7 +17,10 @@
 // With no gamepad open it reads every k_IdleIntervalMs instead, so a stream without one doesn't
 // wake 4000 times a second for nothing; the input handler keeps the count (forkOpenGamepads()). It
 // mustn't ask SDL for the count itself: SDL_NumJoysticks() rebuilds sdl2-compat's device list,
-// which the main thread may be reading.
+// which the main thread may be reading. Each update holds SDL_LockJoysticks(), which in
+// sdl2-compat is a mutex of its own that nothing else takes: an update that finds a device
+// rebuilds that list here (sdl2-compat's event filter), so the main thread's lookups by device
+// index hold it too.
 class ForkInputThread
 {
 public:
