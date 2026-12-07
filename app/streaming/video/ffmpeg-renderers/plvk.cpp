@@ -1035,6 +1035,24 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
         m_LastColorspace = mappedFrame.color;
         SDL_assert(pl_color_space_equal(&mappedFrame.color, &m_LastColorspace));
 
+        // [fork] The swapchain frame that waitToRender() started still holds the
+        // swapchain's mutex, and pl_swapchain_colorspace_hint() takes that mutex
+        // too. It's a plain mutex in release builds of libplacebo (moonlight-qt-deps
+        // v22 on), so the hint would wait for this thread forever: a black stream
+        // at 0 fps that can't be quit. Debug builds made it an error-checking mutex,
+        // which only hid this. So submit that frame first, apply the hint, and
+        // start another; this happens on the first frame and when HDR turns on or off.
+        m_HasPendingSwapchainFrame = false;
+        if (!pl_swapchain_submit_frame(m_Swapchain)) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "pl_swapchain_submit_frame() failed before a colorspace change");
+            SDL_Event event;
+            event.type = SDL_RENDER_DEVICE_RESET;
+            SDL_PushEvent(&event);
+            unmapAvFrameFromPlacebo(frame, &mappedFrame);
+            return;
+        }
+
 #ifdef Q_OS_DARWIN
         // There is a gamma mismatch on macOS between what libplacebo thinks BT.709
         // should use and what the Metal layer actually displays. Use sRGB for the
@@ -1047,6 +1065,14 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
         {
             pl_swapchain_colorspace_hint(m_Swapchain, &mappedFrame.color);
         }
+
+        // The hint makes libplacebo recreate the swapchain here, in the new colorspace.
+        // If that fails (an occluded window), skip this frame as waitToRender() would.
+        if (!pl_swapchain_start_frame(m_Swapchain, &m_SwapchainFrame)) {
+            unmapAvFrameFromPlacebo(frame, &mappedFrame);
+            return;
+        }
+        m_HasPendingSwapchainFrame = true;
     }
 
     // Reserve enough space to avoid allocating under the overlay lock
