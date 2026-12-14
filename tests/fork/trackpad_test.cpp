@@ -94,6 +94,7 @@ static void testOneFinger()
     // It waits until it's decided: three frames
     CHECK(!t.update({touch(1, TouchPhase::Began, 0.25, 0.75)}, 100));
     CHECK(t.touching() && !t.fingersDown());
+    CHECK(!t.onlyLeftOut());  // still being decided: it may become a finger
     CHECK(!t.update({touch(1, TouchPhase::Stationary, 0.25, 0.75)}, 108));
     auto down = t.update({touch(1, TouchPhase::Stationary, 0.25, 0.75)}, 116);
     CHECK(down.has_value());
@@ -106,6 +107,7 @@ static void testOneFinger()
     CHECK(down->time_ms == 116);
     CHECK(down->width >= 13490 && down->width <= 13510);
     CHECK(t.fingersDown() && t.touching());
+    CHECK(!t.onlyLeftOut());
 
     auto move = t.update({touch(1, TouchPhase::Moved, 0.5, 0.5)}, 124);
     CHECK(move && move->contacts[0].phase == luztouchpad::phase_move);
@@ -217,6 +219,7 @@ static void testCancelAndResting()
     CHECK(!t.update({with(thumb, TouchPhase::Stationary)}, 108));
     CHECK(!t.tick(500));
     CHECK(!t.fingersDown() && t.touching());
+    CHECK(t.onlyLeftOut());  // a click with it goes to Windows as a mouse button
 
     // Once it stops resting and moves, it's decided like a new touch: a thumb starting to point
     Touch active = touch(3, TouchPhase::Moved, 0.8, 0.2);
@@ -235,6 +238,7 @@ static void testPalmByHand()
     CHECK(!t.update({with(palm, TouchPhase::Moved)}, 8));
     CHECK(!t.tick(200));
     CHECK(!t.fingersDown() && t.touching());
+    CHECK(t.onlyLeftOut());
     CHECK(t.rejected().palms == 1);
 
     // A finger next to it works as usual
@@ -621,6 +625,14 @@ static void testButtons()
     CHECK(m.button(3, false, 3100) == ButtonAction::Mute);
     CHECK(m.button(1, false, 3101) == ButtonAction::ReleasePad);
     m.touching(false, 3200);
+
+    // A click PressPad that goes to Windows as a mouse button after all (only a resting thumb on
+    // the pad): its release passes too
+    m.touching(true, 3500);
+    CHECK(m.button(1, true, 3510) == ButtonAction::PressPad);
+    m.passButton(1);
+    CHECK(m.button(1, false, 3600) == ButtonAction::Pass);
+    m.touching(false, 3700);
 
     // reset() forgets held buttons
     m.touching(true, 4000);

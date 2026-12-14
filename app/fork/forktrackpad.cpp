@@ -112,6 +112,20 @@ bool ContactTracker::touching() const
     return fingersDown() || !m_Ignored.empty() || !m_Pending.empty();
 }
 
+bool ContactTracker::onlyLeftOut() const
+{
+    if (fingersDown()) {
+        return false;
+    }
+    // A touch still being decided may become a finger, which then carries the pad's button
+    for (const auto& entry : m_Pending) {
+        if (!entry.second.resting) {
+            return false;
+        }
+    }
+    return true;
+}
+
 void ContactTracker::keyDown(std::uint32_t timeMs)
 {
     // A key soon after the last one is typing, which gets the longer window
@@ -664,6 +678,11 @@ ButtonAction MuteFilter::button(int button, bool pressed, std::uint32_t timeMs)
         return ButtonAction::Mute;
     }
     return ButtonAction::Pass;
+}
+
+void MuteFilter::passButton(int button)
+{
+    m_PadButtons.erase(button);
 }
 
 int Carry::take(double value)

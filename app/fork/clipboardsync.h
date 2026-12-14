@@ -88,6 +88,7 @@ private:
     void processResults();
     void apply(const Result& result);
     void reportFailure(const Result& result);
+    void noteAutomaticUpload(const Result& result);
     void downloadBeforeQuit();
     void showToast(const QString& text);
     void hideToast(unsigned generation);
@@ -113,4 +114,6 @@ private:
     long m_LiveChangeCount;     // the Mac pasteboard's change count the live checks last acted on
     unsigned m_LiveTicks;
     bool m_LiveFailureLogged;
+    Uint32 m_UploadRetryAt;     // when the live checks send a failed automatic upload again; 0: none due
+    Uint32 m_UploadRetryMs;     // the wait before that, longer after each failure
 };

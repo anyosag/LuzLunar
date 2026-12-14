@@ -52,6 +52,10 @@ namespace
     // unchanged)
     const Uint32 k_LiveTickMs = 500;
     const unsigned k_LiveFetchEveryTicks = 4;
+    // An automatic upload that failed for a reason that passes is sent again after this, doubled
+    // after each failure up to the most
+    const Uint32 k_UploadRetryFirstMs = 2000;
+    const Uint32 k_UploadRetryMaxMs = 30000;
     const size_t k_CopiesKept = 3;
     const long k_CopyMaxAgeSeconds = 24 * 60 * 60;
     const uint64_t k_FreeSpaceMargin = uint64_t(512) << 20;   // left free on the Mac's disk
@@ -929,7 +933,9 @@ ClipboardSync::ClipboardSync(NvComputer* computer, bool automatic)
       m_LiveTimer(0),
       m_LiveChangeCount(0),
       m_LiveTicks(0),
-      m_LiveFailureLogged(false)
+      m_LiveFailureLogged(false),
+      m_UploadRetryAt(0),
+      m_UploadRetryMs(0)
 {
     // Register the event type on this thread before any worker uses it
     eventType();
@@ -1082,6 +1088,15 @@ void ClipboardSync::liveTick()
         // Copied elsewhere (Universal Clipboard, a clipboard tool) or written by a fetch from the
         // PC, which the upload sees is the PC's own and skips
         m_LiveChangeCount = count;
+        if (m_CanSend) {
+            upload(false);
+        }
+        return;
+    }
+
+    if (m_UploadRetryAt != 0 && SDL_TICKS_PASSED(SDL_GetTicks(), m_UploadRetryAt)) {
+        // A copy whose upload failed: the change count above already counts it as handled
+        m_UploadRetryAt = 0;
         if (m_CanSend) {
             upload(false);
         }
@@ -1259,6 +1274,9 @@ void ClipboardSync::apply(const Result& result)
         if (result.live && !result.failed) {
             m_LiveFailureLogged = false;
         }
+        if (result.kind == Kind::Upload && !result.manual) {
+            noteAutomaticUpload(result);
+        }
         if (result.failed) {
             reportFailure(result);
         }
@@ -1417,6 +1435,28 @@ void ClipboardSync::reportFailure(const Result& result)
         m_AutoFailureShown = true;
         showToast(message);
     }
+}
+
+// The live checks act on a change of the Mac's clipboard once, so an automatic upload that failed
+// would wait for the stream to lose focus, a shortcut or another copy. One that failed for a reason
+// that passes (the PC's clipboard busy, the network) is sent again, later each time; the failure is
+// said once per stream as before.
+void ClipboardSync::noteAutomaticUpload(const Result& result)
+{
+    int status = result.response.httpStatus;
+    bool passing = status == 0 || status == 500 || status == 503;
+    if (!result.failed || !passing) {
+        m_UploadRetryAt = 0;
+        m_UploadRetryMs = 0;
+        return;
+    }
+    m_UploadRetryMs = m_UploadRetryMs == 0 ? k_UploadRetryFirstMs : qMin(m_UploadRetryMs * 2, k_UploadRetryMaxMs);
+    m_UploadRetryAt = SDL_GetTicks() + m_UploadRetryMs;
+    if (m_UploadRetryAt == 0) {
+        m_UploadRetryAt = 1;
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] Clipboard upload failed; sending it again in %u s while the stream is in front",
+                (unsigned)(m_UploadRetryMs / 1000));
 }
 
 void ClipboardSync::downloadBeforeQuit()

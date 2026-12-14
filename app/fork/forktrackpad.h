@@ -136,6 +136,10 @@ namespace ForkTrackpad
         // Any finger on the pad, including ignored ones: the trackpad is in use
         bool touching() const;
 
+        // No finger Windows knows of or may still adopt: whatever is on the pad, palm rejection
+        // left out (a resting thumb, a palm, a finger that landed while typing), or nothing
+        bool onlyLeftOut() const;
+
         std::uint8_t buttons() const { return m_Buttons; }
 
         const RejectStats& rejected() const { return m_Rejected; }
@@ -229,6 +233,10 @@ namespace ForkTrackpad
         bool muteMotion(std::uint32_t timeMs) const;
         bool muteWheel(std::uint32_t timeMs);
         ButtonAction button(int button, bool pressed, std::uint32_t timeMs);
+
+        // A click button() made PressPad goes to Windows as a mouse button after all, and so does
+        // its release
+        void passButton(int button);
 
     private:
         struct Span {
