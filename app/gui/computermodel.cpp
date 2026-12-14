@@ -239,7 +239,9 @@ Session* ComputerModel::createSessionForCurrentGame(int computerIndex)
 
 void ComputerModel::deleteComputer(int computerIndex)
 {
-    Q_ASSERT(computerIndex >= 0 && computerIndex < m_Computers.count());
+    if (computerIndex < 0 || computerIndex >= m_Computers.count()) { // [fork] was only asserted
+        return;
+    }
 
     const QString forkUuid = m_Computers[computerIndex]->uuid; // [fork]
 
@@ -302,7 +304,9 @@ void ComputerModel::wakeComputer(int computerIndex)
 
 void ComputerModel::renameComputer(int computerIndex, QString name)
 {
-    Q_ASSERT(computerIndex >= 0 && computerIndex < m_Computers.count());
+    if (computerIndex < 0 || computerIndex >= m_Computers.count()) { // [fork] was only asserted
+        return;
+    }
 
     m_ComputerManager->renameHost(m_Computers[computerIndex], name);
 }

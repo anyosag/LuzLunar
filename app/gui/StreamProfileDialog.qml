@@ -109,8 +109,9 @@ NavigableDialog {
     property alias scrollY: scroller.contentY
     readonly property real scrollMax: Math.max(0, scroller.contentHeight - scroller.height)
 
-    function openFor(computerIndex, name) {
-        hostUuid = StreamProfiles.hostUuid(ComputerManager, computerIndex)
+    // The PC's uuid, not its row: a row kept by the page is another PC's once the list re-sorts
+    function openFor(uuid, name) {
+        hostUuid = uuid
         appName = name
 
         var profile = StreamProfiles.profile(hostUuid, appName)
