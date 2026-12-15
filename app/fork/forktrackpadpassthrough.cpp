@@ -498,6 +498,13 @@ bool ForkTrackpadPassthrough::muteButton(const SDL_MouseButtonEvent* event)
     }
     switch (s.mute.button(event->button, event->state == SDL_PRESSED, event->timestamp)) {
     case ForkTrackpad::ButtonAction::PressPad:
+        if (s.tracker.buttons() == 0 && s.tracker.onlyLeftOut()) {
+            // Only touches palm rejection left out are on the pad (a thumb resting at the bottom
+            // that clicks, a finger that landed while typing): Windows has no finger to press the
+            // pad with, so the click goes to it as the mouse button it is, and its release too
+            s.mute.passButton(event->button);
+            return false;
+        }
         sendIf(s.tracker.setButton(true, event->timestamp));
         return true;
     case ForkTrackpad::ButtonAction::ReleasePad:

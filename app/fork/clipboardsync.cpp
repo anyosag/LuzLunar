@@ -52,6 +52,16 @@ namespace
     // unchanged)
     const Uint32 k_LiveTickMs = 500;
     const unsigned k_LiveFetchEveryTicks = 4;
+    // An automatic upload that failed for a reason that passes is sent again after this, doubled
+    // after each failure up to the most
+    const Uint32 k_UploadRetryFirstMs = 2000;
+    const Uint32 k_UploadRetryMaxMs = 30000;
+    // ...and given up on after this many sends again of the same copy; the next copy starts over
+    const unsigned k_UploadRetriesMax = 6;
+    // A serverinfo that got no answer is asked again after this, doubled each time up to the most,
+    // while the stream lives; until it answers, whether the PC syncs stays unknown
+    const Uint32 k_PermissionsRetryFirstMs = 3000;
+    const Uint32 k_PermissionsRetryMaxMs = 30000;
     const size_t k_CopiesKept = 3;
     const long k_CopyMaxAgeSeconds = 24 * 60 * 60;
     const uint64_t k_FreeSpaceMargin = uint64_t(512) << 20;   // left free on the Mac's disk
@@ -198,6 +208,10 @@ struct ClipboardSync::Shared
     std::atomic<bool> mayDownloadFiles { false };
     std::atomic<bool> ended { false };      // the stream ended: uploads and file copies in flight stop
     std::atomic<bool> quitting { false };   // the stream is ending: its last fetch leaves files out
+    // The Mac pasteboard's change count of a copy whose automatic upload failed for a reason that
+    // passes, while it's still unsent; 0: none. The worker sets it, so a fetch queued behind that
+    // upload sees it however the main thread's events fall.
+    std::atomic<long> unsentCount { 0 };
     std::atomic<int> pending { 0 };         // requests queued or running, so live checks never pile up
     std::mutex mutex;
     std::condition_variable resultReady;
@@ -658,10 +672,14 @@ namespace
                 state.transport = Transport::Text;
             }
             else if (response.httpStatus != 200) {
+                if (!manual && (response.httpStatus == 0 || response.httpStatus == 500 || response.httpStatus == 503)) {
+                    shared.unsentCount = snapshot.changeCount;
+                }
                 fail(result, response);
                 return;
             }
             else {
+                shared.unsentCount = 0;
                 state.transport = Transport::Bundle;
                 clipbundle::bundle reply;
                 bool decoded = clipbundle::decode(viewOf(response.body), reply);
@@ -685,6 +703,10 @@ namespace
                     state.token = reply.token;
                     state.hostEtag = reply.etag;
                 }
+                // The PC's state now includes what we sent. A liveToken from before it would make the
+                // next live check ask from there, and the PC would send our own copy back whole,
+                // over the Mac's clipboard, losing the types only the Mac has.
+                state.liveToken.clear();
                 state.localChangeCount = snapshot.changeCount;
                 state.localEtag = etag;
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] Sent the clipboard to the host: %s (%d bytes on the wire)",
@@ -724,9 +746,13 @@ namespace
         QByteArray body = QByteArray::fromStdString(text->data);
         ApolloClient::Response response = client.request("actions/clipboard", "type=text", &body, k_RequestTimeoutMs);
         if (response.httpStatus != 200) {
+            if (!manual && (response.httpStatus == 0 || response.httpStatus == 500 || response.httpStatus == 503)) {
+                shared.unsentCount = snapshot.changeCount;
+            }
             fail(result, response);
             return;
         }
+        shared.unsentCount = 0;
         state.hostText = text->data;
         state.localChangeCount = snapshot.changeCount;
         state.localEtag = etag;
@@ -737,12 +763,21 @@ namespace
     }
 
     // Rich sync, on the worker thread: fetches what changed on the host and writes the Mac pasteboard
-    void richDownload(ClipboardSync::Shared& shared, bool manual, ClipboardSync::Result& result, bool live = false)
+    // startCount is the Mac pasteboard's change count when the main thread asked for the fetch, not
+    // when this thread got to it: a copy made in between must still be seen as newer than the fetch
+    void richDownload(ClipboardSync::Shared& shared, bool manual, ClipboardSync::Result& result, bool live, long startCount)
     {
         HostState& state = hostState(shared.target.hostUuid);
-        long startCount = MacPasteboard::changeCount();
         ApolloClient client(shared.target);
 
+        if (!manual) {
+            // The Mac's copy that an upload ahead of this fetch couldn't send: the PC's older
+            // clipboard doesn't replace it, and the PC's state isn't taken in either
+            long unsent = shared.unsentCount.load();
+            if (unsent != 0 && MacPasteboard::changeCount() == unsent) {
+                return;
+            }
+        }
         if (live && state.transport == Transport::Text) {
             return;     // live checks are for clipbundles, which say cheaply that nothing changed
         }
@@ -769,8 +804,11 @@ namespace
             ApolloClient::RequestOptions options;
             options.transferTimeoutMs = k_DownloadStallTimeoutMs;
             options.maxResponseBytes = static_cast<qint64>(clipbundle::k_max_bundle_bytes) + 1024 * 1024;
-            options.cancelled = [] {
-                return s_AppQuitting.load();
+            // A live check is for a stream that's still there: once it ends, a dead PC's 30 s stall
+            // mustn't hold up the next stream's first requests on the one worker. The fetch as the
+            // stream goes to the background or ends is meant to finish, and only quitting stops it.
+            options.cancelled = [&shared, live] {
+                return s_AppQuitting.load() || (live && shared.ended.load());
             };
             ApolloClient::Response response = client.request("actions/clipboard", arguments, nullptr, options);
 
@@ -929,7 +967,14 @@ ClipboardSync::ClipboardSync(NvComputer* computer, bool automatic)
       m_LiveTimer(0),
       m_LiveChangeCount(0),
       m_LiveTicks(0),
-      m_LiveFailureLogged(false)
+      m_LiveFailureLogged(false),
+      m_UploadRetryAt(0),
+      m_UploadRetryMs(0),
+      m_UploadFailures(0),
+      m_UnsentCount(0),
+      m_UploadKey(0),
+      m_PermissionsRetryAt(0),
+      m_PermissionsRetryMs(0)
 {
     // Register the event type on this thread before any worker uses it
     eventType();
@@ -1070,6 +1115,13 @@ void ClipboardSync::localClipboardChanged()
 // reach them without a trip to the Mac first. One request at a time, never a backlog.
 void ClipboardSync::liveTick()
 {
+    if (m_Rich && m_HostSupportsSync && !m_PermissionsKnown && m_PermissionsRetryAt != 0
+        && SDL_TICKS_PASSED(SDL_GetTicks(), m_PermissionsRetryAt) && m_Shared->pending.load() == 0) {
+        // The permissions never came: ask again (the next failure sets the next, longer wait)
+        m_PermissionsRetryAt = 0;
+        submit(Kind::Permissions, false);
+        return;
+    }
     if (!m_Rich || !m_Automatic || !m_HasFocus || !m_HostSupportsSync || !m_PermissionsKnown) {
         return;
     }
@@ -1088,7 +1140,16 @@ void ClipboardSync::liveTick()
         return;
     }
 
-    if (m_CanReceive && ++m_LiveTicks % k_LiveFetchEveryTicks == 0) {
+    if (m_UploadRetryAt != 0 && SDL_TICKS_PASSED(SDL_GetTicks(), m_UploadRetryAt)) {
+        // A copy whose upload failed: the change count above already counts it as handled
+        m_UploadRetryAt = 0;
+        if (m_CanSend) {
+            upload(false);
+        }
+        return;
+    }
+
+    if (m_CanReceive && ++m_LiveTicks % k_LiveFetchEveryTicks == 0 && !holdsUnsentCopy()) {
         submit(Kind::Download, false, QString(), true);
     }
 }
@@ -1158,16 +1219,52 @@ void ClipboardSync::download(bool manual)
         }
         return;
     }
+    if (!manual && holdsUnsentCopy()) {
+        // The Mac's newest copy never reached the PC; the PC's older clipboard mustn't replace it
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] Not fetching the PC's clipboard: the Mac's latest copy hasn't been sent yet");
+        return;
+    }
 
     submit(Kind::Download, manual);
+}
+
+// The copy is sent (or given up): nothing to send again, nothing held
+void ClipboardSync::resetUploadRetries()
+{
+    m_UploadRetryAt = 0;
+    m_UploadRetryMs = 0;
+    m_UploadFailures = 0;
+    m_UploadKey = 0;
+    forgetUnsent();
+}
+
+// The worker records a failed copy's count in Shared::unsentCount, and clears it when an upload
+// succeeds. Results are applied after the worker has moved on, so the main thread clears only the
+// count it knows of: a later upload's failure, recorded meanwhile, keeps its hold.
+void ClipboardSync::forgetUnsent()
+{
+    long known = m_UnsentCount;
+    m_UnsentCount = 0;
+    if (known != 0) {
+        m_Shared->unsentCount.compare_exchange_strong(known, 0);
+    }
+}
+
+// An automatic upload failed and the Mac's clipboard still holds that copy. A fetch would write the
+// PC's clipboard over it, and the upload's later retry would then find nothing to send.
+bool ClipboardSync::holdsUnsentCopy() const
+{
+    return m_Rich && m_UnsentCount != 0 && MacPasteboard::changeCount() == m_UnsentCount;
 }
 
 void ClipboardSync::submit(Kind kind, bool manual, const QString& text, bool live)
 {
     std::shared_ptr<Shared> shared = m_Shared;
+    // Read here, so a copy made before the worker gets to it still counts as newer than the fetch
+    const long startCount = m_Rich ? MacPasteboard::changeCount() : 0;
 
     shared->pending++;
-    workerPool()->start([shared, kind, manual, text, live]() {
+    workerPool()->start([shared, kind, manual, text, live, startCount]() {
         struct Done {
             Shared& shared;
             ~Done() { shared.pending--; }
@@ -1190,6 +1287,7 @@ void ClipboardSync::submit(Kind kind, bool manual, const QString& text, bool liv
         case Kind::Permissions: {
             ApolloClient::HostInfo info = client.hostInfo();
             result.permissions = info.permissions;
+            result.answered = info.answered;
             shared->hostTakesFiles = info.clipboardFiles;
             shared->mayUploadFiles = info.permissions >= 0 && (info.permissions & k_PermFileUpload) != 0;
             shared->mayDownloadFiles = info.permissions >= 0 && (info.permissions & k_PermFileDownload) != 0;
@@ -1197,7 +1295,7 @@ void ClipboardSync::submit(Kind kind, bool manual, const QString& text, bool liv
                 SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] The host takes file copies; Apollo permissions: upload %s, download %s",
                             shared->mayUploadFiles ? "yes" : "no", shared->mayDownloadFiles ? "yes" : "no");
             }
-            if (shared->files) {
+            if (shared->files && info.answered) {
                 // Copies from the PC past the newest few or older than a day, and any left unfinished
                 ClipFiles::tidy(shared->filesBase, k_CopiesKept, k_CopyMaxAgeSeconds);
             }
@@ -1207,6 +1305,7 @@ void ClipboardSync::submit(Kind kind, bool manual, const QString& text, bool liv
             if (shared->rich) {
                 result.rich = true;
                 richUpload(*shared, manual, result);
+                result.unsentCount = shared->unsentCount.load();
             }
             else {
                 QByteArray body = text.toUtf8();
@@ -1216,7 +1315,7 @@ void ClipboardSync::submit(Kind kind, bool manual, const QString& text, bool liv
         case Kind::Download:
             if (shared->rich) {
                 result.rich = true;
-                richDownload(*shared, manual, result, live);
+                richDownload(*shared, manual, result, live, startCount);
             }
             else {
                 result.response = client.request("actions/clipboard", "type=text", nullptr, k_RequestTimeoutMs);
@@ -1259,6 +1358,14 @@ void ClipboardSync::apply(const Result& result)
         if (result.live && !result.failed) {
             m_LiveFailureLogged = false;
         }
+        if (result.kind == Kind::Upload) {
+            if (!result.failed) {
+                resetUploadRetries();       // sent (or nothing to send), by the shortcut too
+            }
+            else if (!result.manual) {
+                noteAutomaticUpload(result);
+            }
+        }
         if (result.failed) {
             reportFailure(result);
         }
@@ -1276,6 +1383,21 @@ void ClipboardSync::apply(const Result& result)
 
     switch (result.kind) {
     case Kind::Permissions:
+        if (!result.answered) {
+            // No answer (the PC busy, the network): not the same as an Apollo that gives no
+            // permissions. Availability stays unknown, shortcuts try as they do before the answer,
+            // and the live checks ask again later.
+            m_PermissionsRetryMs = m_PermissionsRetryMs == 0 ? k_PermissionsRetryFirstMs
+                                                             : qMin(m_PermissionsRetryMs * 2, k_PermissionsRetryMaxMs);
+            m_PermissionsRetryAt = SDL_GetTicks() + m_PermissionsRetryMs;
+            if (m_PermissionsRetryAt == 0) {
+                m_PermissionsRetryAt = 1;
+            }
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] The host didn't answer for the clipboard permissions; asking again in %u s",
+                        (unsigned)(m_PermissionsRetryMs / 1000));
+            break;
+        }
+        m_PermissionsRetryAt = 0;
         m_PermissionsKnown = true;
         if (result.permissions < 0) {
             m_HostSupportsSync = false;
@@ -1419,10 +1541,53 @@ void ClipboardSync::reportFailure(const Result& result)
     }
 }
 
+// The live checks act on a change of the Mac's clipboard once, so an automatic upload that failed
+// would wait for the stream to lose focus, a shortcut or another copy. One that failed for a reason
+// that passes (the PC's clipboard busy, the network) is sent again, later each time, up to a few
+// times for the same copy; a new copy starts over. The failure is said once per stream as before.
+// While the copy is unsent, fetches from the PC leave it alone (holdsUnsentCopy()).
+void ClipboardSync::noteAutomaticUpload(const Result& result)
+{
+    int status = result.response.httpStatus;
+    bool passing = status == 0 || status == 500 || status == 503;
+    if (!passing) {
+        resetUploadRetries();
+        return;
+    }
+    // Which copy keeps failing: the one the worker recorded, or the Mac's clipboard now
+    long key = result.unsentCount != 0 ? result.unsentCount : MacPasteboard::changeCount();
+    if (key != m_UploadKey) {
+        // A different copy than the one that kept failing
+        m_UploadKey = key;
+        m_UploadRetryMs = 0;
+        m_UploadFailures = 0;
+    }
+    m_UnsentCount = result.unsentCount;
+    if (++m_UploadFailures > k_UploadRetriesMax) {
+        // No more retries, and no more hold: the PC's clipboard syncs on again
+        m_UploadRetryAt = 0;
+        forgetUnsent();
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "[fork] Clipboard upload failed %u times; not sending this copy again on its own (⌃⌥⇧U sends it)",
+                    m_UploadFailures);
+        return;
+    }
+    m_UploadRetryMs = m_UploadRetryMs == 0 ? k_UploadRetryFirstMs : qMin(m_UploadRetryMs * 2, k_UploadRetryMaxMs);
+    m_UploadRetryAt = SDL_GetTicks() + m_UploadRetryMs;
+    if (m_UploadRetryAt == 0) {
+        m_UploadRetryAt = 1;
+    }
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "[fork] Clipboard upload failed; sending it again in %u s while the stream is in front",
+                (unsigned)(m_UploadRetryMs / 1000));
+}
+
 void ClipboardSync::downloadBeforeQuit()
 {
     if (!m_HostSupportsSync || (m_PermissionsKnown && !m_CanReceive)) {
         return;
+    }
+
+    if (holdsUnsentCopy()) {
+        return;     // the Mac's unsent copy is newer than anything the PC has
     }
 
     // The host still sees the stream until the connection is stopped after this event, so

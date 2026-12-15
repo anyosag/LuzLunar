@@ -44,9 +44,11 @@ FocusScope {
     property var forkSampleModel: null
     property var forkSampleHost: ({})
     readonly property bool forkSample: forkSampleModel !== null
-    property AppModel forkVisibleModel : forkSample ? null : createModel(false)
-    property AppModel forkFullModel : forkSample ? null : createModel(true)
-    property AppModel forkCountModel : forkSample ? null : createModel(true)
+    // Made once, in Component.onCompleted, not by bindings: createModel() reads forkIsAsleep, so the
+    // bindings made three new models each time the PC woke or slept and left the old ones running
+    property AppModel forkVisibleModel: null
+    property AppModel forkFullModel: null
+    property AppModel forkCountModel: null
     property AppModel appModel : forkShowHidden ? forkFullModel : forkVisibleModel
     property bool activated
     property bool showHiddenGames
@@ -89,6 +91,15 @@ FocusScope {
         // forkHostInfo from inside that evaluation is a binding loop
         Qt.callLater(forkReadHost)
         Qt.callLater(forkReadRunning)
+        // Awake now, the page behaves as one opened for an online PC: going away again takes it
+        // back to Your PCs (the models were made again here before, which did the same)
+        if (!forkIsAsleep) {
+            for (const model of [forkVisibleModel, forkFullModel, forkCountModel]) {
+                if (model) {
+                    model.forkKeepWhenOffline(false)
+                }
+            }
+        }
     }
     Connections {
         target: appGrid.forkComputerModel
@@ -258,7 +269,13 @@ FocusScope {
             if (activated) {
                 forkVisibleModel.computerLost.disconnect(computerLost)
             }
+            // The grid shows forkFullModel now, so the old one can go (it was never destroyed, and
+            // kept running for every change of the PC and the Mac's displays)
+            var replaced = forkVisibleModel
             forkVisibleModel = createModel(false)
+            if (replaced) {
+                replaced.destroy()
+            }
             forkVisibleModel.forkSetNameFilter(forkQuery)
             if (activated) {
                 forkVisibleModel.computerLost.connect(computerLost)
@@ -474,7 +491,16 @@ FocusScope {
 
     // The page was taken off the stack (Back): a wake it started has no page to start the app for
     StackView.onRemoved: forkStopWake()
-    Component.onDestruction: forkStopWake()
+    Component.onDestruction: {
+        forkStopWake()
+        // [fork] The models are the StackView's children (createModel()), so they outlived the page
+        // and kept its PC's pointer
+        for (const model of [forkVisibleModel, forkFullModel, forkCountModel]) {
+            if (model) {
+                model.destroy()
+            }
+        }
+    }
 
     // Click, Return or the menu's first row
     function forkPick(index, name, appid, running, boxart, colorKey) {
@@ -636,7 +662,7 @@ FocusScope {
                 forkSay(qsTr("Opens “Stream settings for %1”: Office, Gaming or Custom").arg(name))
             }
             else {
-                streamProfileDialog.openFor(computerIndex, name)
+                streamProfileDialog.openFor(forkHostUuid, name) // [fork] was computerIndex, stale once the list re-sorts
             }
         }
         else if (actionId === "direct") {
@@ -1405,6 +1431,11 @@ FocusScope {
     }
 
     Component.onCompleted: {
+        if (!forkSample) { // [fork] see forkVisibleModel
+            forkVisibleModel = createModel(false)
+            forkFullModel = createModel(true)
+            forkCountModel = createModel(true)
+        }
         // Don't show any highlighted item until interacting with them.
         currentIndex = -1
         forkReadHost() // [fork]
@@ -1419,6 +1450,12 @@ FocusScope {
         forkClosing = false
         if (forkVisibleModel) {
             forkVisibleModel.computerLost.connect(computerLost) // [fork] was appModel, which can be swapped now
+            // [fork] The PC was removed while another page was on top (Settings › Host & network):
+            // its computerLost came while this page wasn't listening
+            if (forkVisibleModel.forkLost()) {
+                Qt.callLater(computerLost)
+                return
+            }
         }
         activated = true
         forkReadHost() // [fork]
@@ -1470,7 +1507,9 @@ FocusScope {
     function createModel(showHidden) // [fork] was without the argument, showing showHiddenGames
     {
         var model = Qt.createQmlObject('import AppModel; AppModel {}', parent, '')
-        model.initialize(ComputerManager, computerIndex, showHidden)
+        // [fork] By the PC's uuid: computerIndex is the row when the page opened, which is another
+        // PC's once the list re-sorts (a PC removed or found)
+        model.forkInitializeFor(ComputerManager, forkHostUuid, showHidden)
         // [fork] The page stays while its PC sleeps: the apps of its last visit (see contract-library.md)
         if (forkIsAsleep && model.forkKeepWhenOffline) {
             model.forkKeepWhenOffline(true)

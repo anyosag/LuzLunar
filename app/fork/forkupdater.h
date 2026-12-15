@@ -83,6 +83,8 @@ private:
     QString updatesDir() const;
     QString runDir(qint64 run) const;
     void setState(const QString& state, const QString& message);
+    void checkFailed(const QString& message);
+    void setReady();
     void readLastResult();
 
     // A GET that follows redirects only to the hosts ForkUpdateRules::allowedDownloadUrl() allows

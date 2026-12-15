@@ -129,6 +129,41 @@ int main()
         CHECK([[pasteboard types] containsObject:@"com.microsoft.Art--GVML-ClipFormat"]);
         CHECK(find(MacPasteboard::read(name), "ms/gvml") != nullptr);
 
+        // Text with an unpaired surrogate goes as text with U+FFFD, not as an empty item that would blank the PC
+        {
+            unichar broken[] = { 'a', 0xD800, 'b' };
+            NSString* lone = [NSString stringWithCharacters:broken length:3];
+            [pasteboard clearContents];
+            [pasteboard setString:lone forType:NSPasteboardTypeString];
+            MacPasteboard::Snapshot snapshot = MacPasteboard::read(name);
+            const clipbundle::item* plain = find(snapshot, "text/plain");
+            // AppKit stores such a string as nothing at all: no text item, and never an empty one
+            CHECK(plain == nullptr || plain->data == "a\xEF\xBF\xBD" "b");
+            for (const clipbundle::item& it : snapshot.items) {
+                CHECK(!it.data.empty());
+            }
+            unichar onlyBroken[] = { 0xDC00 };
+            [pasteboard clearContents];
+            [pasteboard setString:[NSString stringWithCharacters:onlyBroken length:1] forType:NSPasteboardTypeString];
+            for (const clipbundle::item& it : MacPasteboard::read(name).items) {
+                CHECK(!it.data.empty());
+            }
+        }
+
+        // An empty item isn't written, and when nothing else is left the clipboard stays as it was
+        {
+            CHECK(MacPasteboard::write({ { "text/plain", "keep me" } }, false, name) != 0);
+            long before = MacPasteboard::changeCount(name);
+            CHECK(MacPasteboard::write({ { "text/plain", "" } }, false, name) == 0);
+            CHECK(MacPasteboard::write({ { "text/plain", "" }, { "text/html", "" } }, true, name) == 0);
+            CHECK(MacPasteboard::changeCount(name) == before);
+            CHECK(MacPasteboard::read(name).items.size() >= 1 && find(MacPasteboard::read(name), "text/plain")->data == "keep me");
+            CHECK(MacPasteboard::write({ { "text/plain", "" }, { "text/html", "<b>x</b>" } }, false, name) != 0);
+            MacPasteboard::Snapshot mixed = MacPasteboard::read(name);
+            CHECK(find(mixed, "text/html") != nullptr);
+            CHECK(![[pasteboard types] containsObject:NSPasteboardTypeString]);
+        }
+
         [pasteboard releaseGlobally];
     }
 

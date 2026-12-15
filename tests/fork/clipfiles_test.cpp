@@ -64,8 +64,8 @@ static std::string bigData()
 
 int main()
 {
-    char pattern[] = "/tmp/clipfiles-test-XXXXXX";
-    const char* made = mkdtemp(pattern);
+    std::string pattern = std::string(getenv("TMPDIR") != nullptr ? getenv("TMPDIR") : "/tmp") + "/clipfiles-test-XXXXXX";
+    const char* made = mkdtemp(&pattern[0]);
     if (made == nullptr) {
         std::printf("FAIL: no temporary folder\n");
         return 1;
@@ -162,6 +162,111 @@ int main()
     CHECK(reused.empty());
     writeFile(landed / "Photos" / "b.jpg", "longer");
     CHECK(!ClipFiles::existing(base.string(), out.manifest, reused));
+
+    // ---- A file that can't be opened is left out and counted, and the rest still goes
+    {
+        fs::path locked = root / "locked";
+        fs::create_directories(locked / "Docs");
+        writeFile(locked / "Docs" / "a.txt", "ay");
+        writeFile(locked / "Docs" / "secret.txt", "no");
+        writeFile(locked / "Docs" / "z.txt", "zed");
+        writeFile(locked / "lone.txt", "lone");
+        chmod((locked / "Docs" / "secret.txt").c_str(), 0);
+        chmod((locked / "lone.txt").c_str(), 0);
+        ClipFiles::Outgoing lockedOut;
+        CHECK(ClipFiles::share({(locked / "Docs").string(), (locked / "lone.txt").string()}, lockedOut));
+        if (geteuid() != 0) {
+            CHECK(lockedOut.unreadable == 2);
+            CHECK(indexOf(lockedOut.manifest, "Docs/secret.txt") < 0);
+            CHECK(indexOf(lockedOut.manifest, "lone.txt") < 0);
+        }
+        CHECK(indexOf(lockedOut.manifest, "Docs/a.txt") >= 0 && indexOf(lockedOut.manifest, "Docs/z.txt") >= 0);
+        std::string chunk;
+        for (size_t i = 0; i < lockedOut.manifest.entries.size(); i++) {
+            if (!lockedOut.manifest.entries[i].directory) {
+                CHECK(ClipFiles::readChunk(lockedOut.paths[i], lockedOut.manifest.entries[i], 0, chunk) == ClipFiles::ReadResult::Ok);
+            }
+        }
+        chmod((locked / "Docs" / "secret.txt").c_str(), 0644);
+        chmod((locked / "lone.txt").c_str(), 0644);
+    }
+
+    // ---- Names with ':' and '\\' go under the name the PC would give them, read from the real file
+    {
+        fs::path odd = root / "odd";
+        fs::create_directories(odd / "d:ir");
+        writeFile(odd / "a:b.txt", "colon");
+        writeFile(odd / "a_b.txt", "under");  // takes the same wire name
+        writeFile(odd / "d:ir" / "x\\y.txt", "slash");
+        // An unreadable "e:f.txt" doesn't keep the readable "e_f.txt" from going
+        writeFile(odd / "e:f.txt", "no");
+        writeFile(odd / "e_f.txt", "yes");
+        chmod((odd / "e:f.txt").c_str(), 0);
+        ClipFiles::Outgoing shadow;
+        CHECK(ClipFiles::share({(odd / "e:f.txt").string(), (odd / "e_f.txt").string()}, shadow));
+        if (geteuid() != 0) {
+            CHECK(shadow.unreadable == 1);
+            CHECK(shadow.manifest.entries.size() == 1 && shadow.paths[0] == (odd / "e_f.txt").string());
+        }
+        chmod((odd / "e:f.txt").c_str(), 0644);
+        fs::remove(odd / "e:f.txt");
+        fs::remove(odd / "e_f.txt");
+        ClipFiles::Outgoing oddOut;
+        CHECK(ClipFiles::share({(odd / "a:b.txt").string(), (odd / "d:ir").string()}, oddOut));
+        CHECK(oddOut.unreadable == 0);
+        int colon = indexOf(oddOut.manifest, "a_b.txt");
+        CHECK(colon >= 0 && oddOut.paths[colon] == (odd / "a:b.txt").string());
+        CHECK(indexOf(oddOut.manifest, "d_ir") >= 0);
+        int slash = indexOf(oddOut.manifest, "d_ir/x_y.txt");
+        CHECK(slash >= 0 && oddOut.paths[slash] == (odd / "d:ir" / "x\\y.txt").string());
+        std::string chunk;
+        CHECK(slash >= 0 && ClipFiles::readChunk(oddOut.paths[slash], oddOut.manifest.entries[slash], 0, chunk) == ClipFiles::ReadResult::Ok && chunk == "slash");
+
+        // The whole folder: "a:b.txt" first in name order ("a:" sorts before "a_"), so a_b.txt is the later one, left out
+        ClipFiles::Outgoing folderOut;
+        CHECK(ClipFiles::share({odd.string()}, folderOut));
+        CHECK(folderOut.unreadable == 1);
+        int first = indexOf(folderOut.manifest, "odd/a_b.txt");
+        CHECK(first >= 0 && folderOut.paths[first] == (odd / "a:b.txt").string());
+        CHECK(clipbundle::local_paths(folderOut.manifest).size() == folderOut.manifest.entries.size());
+        for (const std::string& local : clipbundle::local_paths(folderOut.manifest)) {
+            CHECK(!local.empty());
+        }
+    }
+
+    // ---- Names that differ only in Unicode form are the same file on a Mac: the later one is left out
+    {
+        clipbundle::file_manifest m;
+        m.transfer = std::string(32, '1');
+        const char* nfc = "caf\xC3\xA9.txt";
+        const char* nfd = "cafe\xCC\x81.txt";
+        const char* names[] = {nfc, nfd, "other.txt"};
+        for (const char* n : names) {
+            clipbundle::file_entry e;
+            e.path = n;
+            e.size = 3;
+            e.mtime = 1700000000;
+            m.entries.push_back(e);
+        }
+        fs::path nbase = root / "ncache";
+        ClipFiles::Incoming nin;
+        CHECK(ClipFiles::prepare(nbase.string(), m, nin));
+#ifdef __APPLE__
+        CHECK(!nin.local[0].empty() && nin.local[1].empty() && !nin.local[2].empty());
+        CHECK(!ClipFiles::writeChunk(nin, m, 1, 0, "bad"));
+#endif
+        CHECK(ClipFiles::writeChunk(nin, m, 0, 0, "one"));
+        CHECK(ClipFiles::writeChunk(nin, m, 2, 0, "two"));
+        std::vector<std::string> ntop;
+        CHECK(ClipFiles::complete(nbase.string(), nin, m, ntop));
+        CHECK(readFile(fs::path(nbase) / m.transfer / nin.local[0]) == "one");
+        std::vector<std::string> nreused;
+        CHECK(ClipFiles::existing(nbase.string(), m, nreused));
+        CHECK(nreused == ntop);
+#ifdef __APPLE__
+        CHECK(ntop.size() == 2);
+#endif
+    }
 
     // ---- Tidying: unfinished copies go, and old ones past the newest few
     fs::create_directories(base / (std::string(32, 'a') + ".partial"));

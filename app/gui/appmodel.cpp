@@ -37,6 +37,35 @@ void AppModel::initialize(ComputerManager* computerManager, int computerIndex, b
     updateAppList(m_Computer->appList);
 }
 
+void AppModel::forkInitializeFor(ComputerManager* computerManager, const QString& uuid, bool showHiddenGames)
+{
+    int row = -1;
+    const QVector<NvComputer*> computers = computerManager->getComputers();
+    for (int i = 0; i < computers.count(); i++) {
+        QReadLocker lock(&computers[i]->lock);
+        if (computers[i]->uuid == uuid) {
+            row = i;
+            break;
+        }
+    }
+    initialize(computerManager, row, showHiddenGames);
+}
+
+// [fork] ComputerManager::deleteHost() takes the PC out of the list, tells every model, then deletes it
+// on a worker thread. A model that kept the pointer (a page under Settings, where the PC was removed,
+// or one not destroyed yet) read freed memory on its next use: it lets go of it here instead.
+void AppModel::forkForget()
+{
+    beginResetModel();
+    m_Computer = nullptr;
+    m_AllApps.clear();
+    m_VisibleApps.clear();
+    m_CurrentGameId = 0;
+    m_ForkLost = true;
+    endResetModel();
+    emit computerLost();
+}
+
 void AppModel::forkKeepWhenOffline(bool keep)
 {
     m_ForkKeepOffline = keep;
@@ -62,7 +91,9 @@ QString AppModel::getRunningAppName()
 
 Session* AppModel::createSessionForApp(int appIndex)
 {
-    Q_ASSERT(appIndex >= 0 && appIndex < m_VisibleApps.count());
+    if (m_Computer == nullptr || appIndex < 0 || appIndex >= m_VisibleApps.count()) { // [fork] was only asserted
+        return nullptr;
+    }
     NvApp app = m_VisibleApps.at(appIndex);
 
     return StreamProfiles::createSession(m_Computer, app); // [fork]
@@ -164,10 +195,10 @@ int AppModel::rowCount(const QModelIndex &parent) const
 
 QVariant AppModel::data(const QModelIndex &index, int role) const
 {
-    if (!index.isValid())
+    // [fork] No PC any more, or a row past the list: was only asserted
+    if (!index.isValid() || m_Computer == nullptr || index.row() < 0 || index.row() >= m_VisibleApps.count())
         return QVariant();
 
-    Q_ASSERT(index.row() >= 0 && index.row() < m_VisibleApps.count());
     NvApp app = m_VisibleApps.at(index.row());
 
     switch (role)
@@ -214,6 +245,9 @@ QHash<int, QByteArray> AppModel::roleNames() const
 
 void AppModel::quitRunningApp()
 {
+    if (m_Computer == nullptr) { // [fork] the PC was removed
+        return;
+    }
     m_ComputerManager->quitRunningApp(m_Computer);
 }
 
@@ -231,6 +265,9 @@ bool AppModel::isAppCurrentlyVisible(const NvApp& app)
 QVector<NvApp> AppModel::getVisibleApps(const QVector<NvApp>& appList)
 {
     QVector<NvApp> visibleApps;
+    if (m_Computer == nullptr) { // [fork] the PC was removed (the display watcher still calls)
+        return visibleApps;
+    }
 
     for (const NvApp& app : appList) {
         // Don't immediately hide games that were previously visible. This
@@ -319,7 +356,9 @@ void AppModel::updateAppList(QVector<NvApp> newList)
 
 void AppModel::setAppHidden(int appIndex, bool hidden)
 {
-    Q_ASSERT(appIndex >= 0 && appIndex < m_VisibleApps.count());
+    if (m_Computer == nullptr || appIndex < 0 || appIndex >= m_VisibleApps.count()) { // [fork] was only asserted
+        return;
+    }
     int appId = m_VisibleApps.at(appIndex).id;
 
     {
@@ -338,7 +377,9 @@ void AppModel::setAppHidden(int appIndex, bool hidden)
 
 void AppModel::setAppDirectLaunch(int appIndex, bool directLaunch)
 {
-    Q_ASSERT(appIndex >= 0 && appIndex < m_VisibleApps.count());
+    if (m_Computer == nullptr || appIndex < 0 || appIndex >= m_VisibleApps.count()) { // [fork] was only asserted
+        return;
+    }
     int appId = m_VisibleApps.at(appIndex).id;
 
     {
@@ -365,7 +406,13 @@ void AppModel::setAppDirectLaunch(int appIndex, bool directLaunch)
 void AppModel::handleComputerStateChanged(NvComputer* computer)
 {
     // Ignore updates for computers that aren't ours
-    if (computer != m_Computer) {
+    if (m_Computer == nullptr || computer != m_Computer) { // [fork] or none any more
+        return;
+    }
+
+    // [fork] Removed: deleteHost() took it out of the list before telling us, and deletes it next
+    if (!m_ComputerManager->getComputers().contains(computer)) {
+        forkForget();
         return;
     }
 
@@ -441,7 +488,10 @@ void AppModel::handleComputerStateChanged(NvComputer* computer)
 
 void AppModel::handleBoxArtLoaded(NvComputer* computer, NvApp app, QUrl /* image */)
 {
-    Q_ASSERT(computer == m_Computer);
+    // [fork] Art for a PC removed since it was asked for (was an assert)
+    if (m_Computer == nullptr || computer != m_Computer) {
+        return;
+    }
 
     int index = m_VisibleApps.indexOf(app);
 

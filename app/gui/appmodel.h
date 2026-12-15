@@ -28,6 +28,14 @@ public:
     // Must be called before any QAbstractListModel functions
     Q_INVOKABLE void initialize(ComputerManager* computerManager, int computerIndex, bool showHiddenGames);
 
+    // [fork] initialize() for the PC with this uuid, wherever it is in the list now: a row number
+    // kept from when a page opened points at another PC once the list re-sorts
+    Q_INVOKABLE void forkInitializeFor(ComputerManager* computerManager, const QString& uuid, bool showHiddenGames);
+
+    // [fork] The PC was removed while this model showed it: it holds no PC any more, and computerLost
+    // was emitted (to a page that may have been under another one then)
+    Q_INVOKABLE bool forkLost() const { return m_ForkLost; }
+
     Q_INVOKABLE Session* createSessionForApp(int appIndex);
 
     // [fork] The row of the app with this ID, or -1: rows shift when the multi-display app comes
@@ -82,13 +90,17 @@ signals:
     void computerLost();
 
 private:
+    void forkForget(); // [fork]
+
+private:
     void updateAppList(QVector<NvApp> newList);
 
     QVector<NvApp> getVisibleApps(const QVector<NvApp>& appList);
 
     bool isAppCurrentlyVisible(const NvApp& app);
 
-    NvComputer* m_Computer = nullptr; // [fork] null until initialize(), which forkHostInfo() checks
+    NvComputer* m_Computer = nullptr; // [fork] null until initialize(), and once the PC is removed (forkForget())
+    bool m_ForkLost = false;
     BoxArtManager m_BoxArtManager;
     ComputerManager* m_ComputerManager;
     QVector<NvApp> m_VisibleApps, m_AllApps;

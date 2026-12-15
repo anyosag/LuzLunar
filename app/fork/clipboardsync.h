@@ -71,10 +71,12 @@ public:
         QString text;           // text sync: the uploaded text
         bool rich = false;      // rich sync: the worker already applied the result
         bool failed = false;    // rich sync: response holds the failure to report
+        long unsentCount = 0;   // uploads: a copy whose automatic upload failed for a reason that passes (its change count)
         QString toast;          // rich sync and notices: a message to show
         bool whenBack = false;  // the toast waits until the stream has focus again
         bool setBadge = false;  // file copies: badge replaces the text on the Dock icon
         QString badge;
+        bool answered = false;  // permissions: the host answered serverinfo (permissions < 0 then means not Apollo)
         bool live = false;      // a check made while the stream is in front: failures stay in the log
     };
 
@@ -88,6 +90,10 @@ private:
     void processResults();
     void apply(const Result& result);
     void reportFailure(const Result& result);
+    void noteAutomaticUpload(const Result& result);
+    bool holdsUnsentCopy() const;
+    void resetUploadRetries();
+    void forgetUnsent();
     void downloadBeforeQuit();
     void showToast(const QString& text);
     void hideToast(unsigned generation);
@@ -113,4 +119,11 @@ private:
     long m_LiveChangeCount;     // the Mac pasteboard's change count the live checks last acted on
     unsigned m_LiveTicks;
     bool m_LiveFailureLogged;
+    Uint32 m_UploadRetryAt;     // when the live checks send a failed automatic upload again; 0: none due
+    Uint32 m_UploadRetryMs;     // the wait before that, longer after each failure
+    unsigned m_UploadFailures;  // failures of the same copy, so retries stop after a few
+    long m_UnsentCount;         // the Mac pasteboard's change count of a copy whose automatic upload failed and is waiting for its retries; 0: none
+    long m_UploadKey;           // the copy that m_UploadFailures counts
+    Uint32 m_PermissionsRetryAt;    // when the live checks ask for the permissions again after no answer; 0: none due
+    Uint32 m_PermissionsRetryMs;
 };

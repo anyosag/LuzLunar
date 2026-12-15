@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -131,6 +132,28 @@ void ForkUpdater::setState(const QString& state, const QString& message)
     emit changed();
 }
 
+void ForkUpdater::setReady()
+{
+    if (!m_Supported) {
+        setState(QStringLiteral("ready"), tr("%1 is ready, but this build can't replace itself. Install it by hand once.").arg(latestVersion()));
+    }
+    else {
+        setState(QStringLiteral("ready"), tr("%1 is ready to install.").arg(latestVersion()));
+    }
+}
+
+// A check that fails (offline after waking, say) says nothing about the update already downloaded
+// and checked: it stays ready, to install from Settings, on quit or while idle
+void ForkUpdater::checkFailed(const QString& message)
+{
+    if (!m_ReadyApp.isEmpty()) {
+        qWarning() << "[fork] Update check failed; the ready update stays:" << message;
+        setReady();
+        return;
+    }
+    setState(QStringLiteral("failed"), message);
+}
+
 void ForkUpdater::start()
 {
     if (m_Started) {
@@ -242,7 +265,7 @@ void ForkUpdater::check()
         manifestReply->deleteLater();
         QByteArray manifest = manifestReply->readAll();
         if (manifestReply->error() != QNetworkReply::NoError || manifest.size() > (qsizetype)ForkUpdateRules::k_MaxManifestSize) {
-            setState(QStringLiteral("failed"), tr("Couldn't check for updates: %1").arg(manifestReply->errorString()));
+            checkFailed(tr("Couldn't check for updates: %1").arg(manifestReply->errorString()));
             return;
         }
 
@@ -251,7 +274,7 @@ void ForkUpdater::check()
             signatureReply->deleteLater();
             QByteArray signature = signatureReply->read(1024);
             if (signatureReply->error() != QNetworkReply::NoError) {
-                setState(QStringLiteral("failed"), tr("Couldn't check for updates: %1").arg(signatureReply->errorString()));
+                checkFailed(tr("Couldn't check for updates: %1").arg(signatureReply->errorString()));
                 return;
             }
             onManifest(manifest, signature);
@@ -262,14 +285,14 @@ void ForkUpdater::check()
 void ForkUpdater::onManifest(const QByteArray& manifest, const QByteArray& signature)
 {
     if (!ForkUpdateRules::verifyManifest(ForkUpdateKey::k_PublicKey, manifest.toStdString(), signature.toStdString())) {
-        setState(QStringLiteral("failed"), tr("The update's signature doesn't match LuzLunar's key, so it was ignored."));
+        checkFailed(tr("The update's signature doesn't match LuzLunar's key, so it was ignored."));
         return;
     }
 
     QJsonParseError parseError;
     QJsonDocument document = QJsonDocument::fromJson(manifest, &parseError);
     if (document.isNull() || !document.isObject()) {
-        setState(QStringLiteral("failed"), tr("The update's description can't be read."));
+        checkFailed(tr("The update's description can't be read."));
         return;
     }
     QJsonObject json = document.object();
@@ -291,7 +314,7 @@ void ForkUpdater::onManifest(const QByteArray& manifest, const QByteArray& signa
 
     std::string error;
     if (!ForkUpdateRules::validate(m, ForkUpdateKey::k_Product, ForkUpdateKey::k_AssetUrlPrefix, &error)) {
-        setState(QStringLiteral("failed"), tr("The update was ignored: %1").arg(QString::fromStdString(error)));
+        checkFailed(tr("The update was ignored: %1").arg(QString::fromStdString(error)));
         return;
     }
 
@@ -305,9 +328,11 @@ void ForkUpdater::onManifest(const QByteArray& manifest, const QByteArray& signa
         return;
     }
     if (sameAsReady) {
-        setState(QStringLiteral("ready"), tr("%1 is ready to install.").arg(latestVersion()));
+        setReady();
         return;
     }
+    // A newer update replaces the ready one: download() deletes its folder
+    m_ReadyApp.clear();
     download();
 }
 
@@ -428,12 +453,7 @@ void ForkUpdater::verifyExtracted()
     }
 
     m_ReadyApp = app;
-    if (!m_Supported) {
-        setState(QStringLiteral("ready"), tr("%1 is ready, but this build can't replace itself. Install it by hand once.").arg(latestVersion()));
-    }
-    else {
-        setState(QStringLiteral("ready"), tr("%1 is ready to install.").arg(latestVersion()));
-    }
+    setReady();
 }
 
 void ForkUpdater::installNow()

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <set>
 #include <utility>
 
 #include <dirent.h>
@@ -13,6 +14,10 @@
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <unistd.h>
+
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#endif
 
 namespace ClipFiles
 {
@@ -37,6 +42,93 @@ namespace
         return name == ".DS_Store" || name.compare(0, 2, "._") == 0;
     }
 
+    // The name a Mac file goes by on the wire: ':' and '\' (Finder shows ':' as '/') become
+    // '_', as clipbundle's safe_name() does on arrival, so such a file isn't taken for a badly formed path
+    std::string wireName(const std::string& name)
+    {
+        std::string out = name;
+        std::replace(out.begin(), out.end(), ':', '_');
+        std::replace(out.begin(), out.end(), '\\', '_');
+        return out;
+    }
+
+    // A file that can't be opened (mode 000, a folder macOS privacy denies) would stop the copy part way:
+    // it's left out and counted, as an unreadable folder is. A dataless file (iCloud Drive and other
+    // File Provider files not on this Mac yet) isn't opened: that would download it, or ask for
+    // permission, before anyone knows the copy goes through. readChunk() deals with it when it's read.
+    bool openable(const std::string& path, const struct stat& st)
+    {
+#ifdef SF_DATALESS
+        if ((st.st_flags & SF_DATALESS) != 0) {
+            return true;
+        }
+#endif
+        (void)st;
+        int fd = open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            return false;
+        }
+        close(fd);
+        return true;
+    }
+
+    // A name as the Mac's file system compares it: APFS keeps "é" typed as one character or as e plus
+    // an accent as the same name, and case doesn't matter. Elsewhere, ASCII case only.
+    std::string sameFileKey(const std::string& path)
+    {
+#ifdef __APPLE__
+        CFStringRef text = CFStringCreateWithBytes(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(path.data()),
+                                                   static_cast<CFIndex>(path.size()), kCFStringEncodingUTF8, false);
+        if (text != nullptr) {
+            CFMutableStringRef copy = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, text);
+            CFRelease(text);
+            if (copy != nullptr) {
+                CFStringNormalize(copy, kCFStringNormalizationFormD);
+                CFStringFold(copy, kCFCompareCaseInsensitive, nullptr);
+                CFIndex length = CFStringGetMaximumSizeForEncoding(CFStringGetLength(copy), kCFStringEncodingUTF8) + 1;
+                std::string key(static_cast<size_t>(length), '\0');
+                bool ok = CFStringGetCString(copy, &key[0], length, kCFStringEncodingUTF8);
+                CFRelease(copy);
+                if (ok) {
+                    key.resize(strlen(key.c_str()));
+                    return key;
+                }
+            }
+        }
+#endif
+        std::string key = path;
+        for (char& c : key) {
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        return key;
+    }
+
+    // clipbundle::local_paths(), and also leaves out an entry that lands on the same file as an earlier
+    // one on this Mac (names that differ only in Unicode form), with what's inside it. prepare() and
+    // existing() both use it, so they agree on what was written.
+    std::vector<std::string> localPaths(const clipbundle::file_manifest& manifest)
+    {
+        std::vector<std::string> local = clipbundle::local_paths(manifest);
+        std::set<std::string> taken;
+        std::vector<std::string> leftOut;  // original paths of entries left out here, with a '/' after
+        for (size_t i = 0; i < local.size(); i++) {
+            if (local[i].empty()) {
+                continue;
+            }
+            const std::string& original = manifest.entries[i].path;
+            bool inside = std::any_of(leftOut.begin(), leftOut.end(), [&original](const std::string& prefix) {
+                return original.compare(0, prefix.size(), prefix) == 0;
+            });
+            if (inside || !taken.insert(sameFileKey(local[i])).second) {
+                local[i].clear();
+                leftOut.push_back(original + "/");
+            }
+        }
+        return local;
+    }
+
     class Walker
     {
     public:
@@ -55,7 +147,9 @@ namespace
                 m_Out.unreadable++;
                 return true;
             }
-            if (!clipbundle::well_formed_path(name)) {
+            name = wireName(name);
+            // The name is taken only by a file that goes, so an unreadable one doesn't shadow a sibling
+            if (!clipbundle::well_formed_path(name) || (!directory && !openable(path, st)) || !m_RootNames.insert(name).second) {
                 m_Out.unreadable++;
                 return true;
             }
@@ -104,13 +198,16 @@ namespace
 
             // In name order, so the same folder gives the same manifest
             std::sort(names.begin(), names.end());
+            std::set<std::string> taken;  // wire names in this folder
             for (const std::string& name : names) {
                 std::string path = folder + "/" + name;
-                std::string child = relative + "/" + name;
+                std::string child = relative + "/" + wireName(name);
                 struct stat st;
-                // Links are left out: they could lead out of the folder, or around in a loop
+                // Links are left out: they could lead out of the folder, or around in a loop. So are
+                // files that can't be opened, and a name that another one's wire name took already.
                 if (lstat(path.c_str(), &st) != 0 || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) ||
-                        !clipbundle::well_formed_path(child)) {
+                        !clipbundle::well_formed_path(child) || (S_ISREG(st.st_mode) && !openable(path, st)) ||
+                        !taken.insert(child).second) {
                     m_Out.unreadable++;
                     continue;
                 }
@@ -125,6 +222,7 @@ namespace
 
         Outgoing& m_Out;
         uint64_t m_Bytes = 0;
+        std::set<std::string> m_RootNames;
     };
 
     std::string join(const std::string& folder, const std::string& relative)
@@ -221,7 +319,7 @@ bool prepare(const std::string& base, const clipbundle::file_manifest& manifest,
 {
     in = Incoming();
     in.folder = join(base, manifest.transfer + k_PartialSuffix);
-    in.local = clipbundle::local_paths(manifest);
+    in.local = localPaths(manifest);
 
     std::error_code ec;
     fs::remove_all(in.folder, ec);
@@ -312,7 +410,7 @@ bool existing(const std::string& base, const clipbundle::file_manifest& manifest
 {
     topLevel.clear();
     std::string folder = join(base, manifest.transfer);
-    std::vector<std::string> local = clipbundle::local_paths(manifest);
+    std::vector<std::string> local = localPaths(manifest);
     for (size_t i = 0; i < manifest.entries.size(); i++) {
         if (local[i].empty()) {
             continue;

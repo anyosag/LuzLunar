@@ -238,10 +238,13 @@ STATUS=$?
 if [ "$SMOKE_DIR" != "$PWD" ]; then
   rm -rf "$SMOKE_DIR"
 fi
+# Any other failure stops the build too: a crash at launch (134, a framework macdeployqt missed;
+# 139) or a hang (142, the alarm) was only a warning, and such a build was published as an update
 case $STATUS in
   0) echo "$APP_NAME started and exited cleanly" ;;
   137) fail "$APP_NAME was killed at launch (SIGKILL), which usually means an invalid code signature" ;;
-  *) echo "::warning::$APP_NAME --version exited with status $STATUS (not a signature failure)" ;;
+  142) fail "$APP_NAME --version didn't exit within 60 s" ;;
+  *) fail "$APP_NAME --version exited with status $STATUS (a crash at launch, or a library it can't load)" ;;
 esac
 
 # The app as over-the-air updates download it (app/fork/forkupdater.cpp). ditto keeps the signature

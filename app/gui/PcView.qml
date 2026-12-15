@@ -448,6 +448,7 @@ Item {
         computerModel.pairComputer(i, pin)
         pairDialog.pin = pin
         pairDialog.pcIndex = i
+        pairDialog.pcUuid = m.uuid
         pairDialog.pcName = m.name
         pairDialog.paired = false
         pairDialog.open()
@@ -621,7 +622,7 @@ Item {
             showPcDetailsDialog.open()
             break
         case "remove":
-            deletePcDialog.pcIndex = i
+            deletePcDialog.pcUuid = m.uuid
             deletePcDialog.pcName = m.name
             deletePcDialog.open()
             break
@@ -1200,7 +1201,16 @@ Item {
         colorKey: pcPage.hueOf(pcPage.rowOf(pcIndex))
         onConfirmed: {
             var component = Qt.createComponent("QuitSegue.qml")
-            var index = pcIndex
+            // [fork] The PC's row now, by its uuid: pcIndex was its row when the dialog opened, another
+            // PC's if the list re-sorted since (a PC found, a name change). The quit itself runs later
+            // (QuitSegue), so it looks the row up again then.
+            var uuid = pcUuid
+            var index = pcPage.computerModel.forkIndexOf(uuid)
+            if (index < 0) return
+            var quitApp = function () {
+                var row = pcPage.computerModel.forkIndexOf(uuid)
+                if (row >= 0) pcPage.computerModel.quitRunningApp(row)
+            }
             var name = appName
             var host = pcName
             if (switching) {
@@ -1209,7 +1219,7 @@ Item {
                 if (!session) { pcPage.openApps(index, pcPage.geoOrigin(index)); return }
                 stackView.push(component.createObject(stackView, {
                                                           "appName": name,
-                                                          "quitRunningAppFn": function () { pcPage.computerModel.quitRunningApp(index) },
+                                                          "quitRunningAppFn": quitApp,
                                                           "nextAppName": nextAppName,
                                                           "nextSession": session,
                                                           "nextHostName": host,
@@ -1226,7 +1236,7 @@ Item {
             ComputerManager.quitAppCompleted.connect(quitDone)
             stackView.push(component.createObject(stackView, {
                                                       "appName": name,
-                                                      "quitRunningAppFn": function () { pcPage.computerModel.quitRunningApp(index) },
+                                                      "quitRunningAppFn": quitApp,
                                                       "nextAppName": "",
                                                       "nextSession": null
                                                   }))
@@ -1251,6 +1261,7 @@ Item {
         property string pin : "0000"
         property string pcName: ""
         property int pcIndex: -1
+        property string pcUuid: "" // [fork] the PC, whatever its row by the time pairing ends
         property bool paired: false
 
         title: paired ? qsTr("Paired with %1").arg(pcName) : qsTr("Pair with %1").arg(pcName)
@@ -1268,8 +1279,11 @@ Item {
 
         onAccepted: {
             if (paired) {
+                // [fork] Its row now: pcIndex was the row when pairing started
+                var row = computerModel.forkIndexOf(pcUuid)
+                if (row < 0) return
                 var component = Qt.createComponent("AppView.qml")
-                var appView = component.createObject(stackView, {"computerIndex": pcIndex, "objectName": pcName, "forkHostStatus": qsTr("Online")})
+                var appView = component.createObject(stackView, {"computerIndex": row, "objectName": pcName, "forkHostStatus": qsTr("Online")})
                 stackView.push(appView)
             }
         }
@@ -1335,7 +1349,7 @@ Item {
     NavigableMessageDialog {
         id: deletePcDialog
         // don't allow edits to the rest of the window while open
-        property int pcIndex : -1
+        property string pcUuid : "" // [fork] was pcIndex, a row that's another PC's if the list re-sorts while this is open
         property string pcName : ""
         // [fork] The design's wording, a red Remove and no icon (was "Are you sure you want to remove '%1'?" with Yes/No)
         title: qsTr("Remove %1?").arg(pcName)
@@ -1354,7 +1368,9 @@ Item {
         }
 
         onAccepted: {
-            computerModel.deleteComputer(pcIndex)
+            var row = computerModel.forkIndexOf(pcUuid) // [fork]
+            if (row < 0) return
+            computerModel.deleteComputer(row)
             window.forkToast(qsTr("Removed %1").arg(pcName)) // [fork]
         }
     }
