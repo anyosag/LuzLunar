@@ -41,9 +41,27 @@ namespace
         return data != nil ? std::string(static_cast<const char*>(data.bytes), data.length) : std::string();
     }
 
+    // Text with an unpaired UTF-16 surrogate has no strict UTF-8 form (nil, which would send an empty
+    // text and blank the PC's clipboard): the bad characters become U+FFFD and the rest goes through
     std::string utf8Of(NSString* string)
     {
-        return bytesOf([string dataUsingEncoding:NSUTF8StringEncoding]);
+        NSData* data = [string dataUsingEncoding:NSUTF8StringEncoding];
+        if (data == nil && string.length > 0) {
+            std::vector<unichar> units(string.length);
+            [string getCharacters:units.data() range:NSMakeRange(0, units.size())];
+            for (size_t i = 0; i < units.size(); i++) {
+                unichar c = units[i];
+                if (c >= 0xD800 && c <= 0xDBFF && i + 1 < units.size() && units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF) {
+                    i++;  // a valid pair
+                }
+                else if (c >= 0xD800 && c <= 0xDFFF) {
+                    units[i] = 0xFFFD;
+                }
+            }
+            NSString* fixed = [NSString stringWithCharacters:units.data() length:units.size()];
+            data = [fixed dataUsingEncoding:NSUTF8StringEncoding];
+        }
+        return bytesOf(data);
     }
 
     // HTML on the pasteboard is usually UTF-8, but may be UTF-16 or (rarely) Windows-1252
@@ -120,6 +138,10 @@ namespace
 
         std::vector<std::pair<size_t, clipbundle::item>> items;
         auto add = [&items](size_t position, const char* type, std::string data) {
+            // Never an empty item: it would blank the other side's clipboard
+            if (data.empty()) {
+                return;
+            }
             items.push_back({position, clipbundle::item { type, std::move(data) }});
         };
 
@@ -260,13 +282,13 @@ long MacPasteboard::write(const std::vector<clipbundle::item>& items, bool conce
         for (const clipbundle::item& it : items) {
             const clipbundle::type_info* info = clipbundle::find_type(it.type);
             // Images must be the format they claim: the app that pastes decodes whatever the bytes are
-            if (info == nullptr || !clipbundle::data_matches_type(it.type, it.data)) {
+            if (info == nullptr || it.data.empty() || !clipbundle::data_matches_type(it.type, it.data)) {
                 continue;
             }
 
             if (it.type == "text/plain") {
                 NSString* text = [[[NSString alloc] initWithBytes:it.data.data() length:it.data.size() encoding:NSUTF8StringEncoding] autorelease];
-                if (text != nil && [item setString:text forType:NSPasteboardTypeString]) {
+                if (text.length > 0 && [item setString:text forType:NSPasteboardTypeString]) {
                     any = true;
                 }
                 continue;
@@ -274,7 +296,7 @@ long MacPasteboard::write(const std::vector<clipbundle::item>& items, bool conce
 
             std::string bytes = it.type == "text/html" ? clipbundle::ensure_utf8_meta(it.data) : it.data;
             NSData* data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
-            if ([item setData:data forType:@(info->mac_type)]) {
+            if (data.length > 0 && [item setData:data forType:@(info->mac_type)]) {
                 any = true;
             }
         }
